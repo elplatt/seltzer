@@ -966,10 +966,9 @@ function command_set_password () {
  */
 function command_user_permissions_update () {
     global $db_connect;
-    global $esc_post;
     // Check permissions
-    if (!user_access('user_edit')) {
-        error_register('Current user does not have permission: user_edit');
+    if (!user_access('user_permissions_edit')) {
+        error_register('Current user does not have permission: user_permissions_edit');
         return crm_url('permissions');
     }
     // Check status of each permission for each role
@@ -1259,6 +1258,9 @@ function user_permissions_form () {
 function user_role_edit_form ($cid) {
     // Get user data
     $data = user_data(array('cid'=>$cid));
+    if (empty($data)) {
+        return null;
+    }
     $user = $data[0];
     // Get role data
     $roles = user_role_list();
@@ -1300,7 +1302,6 @@ function user_role_edit_form ($cid) {
  * @return The table structure.
  */
 function user_table ($opts) {
-    $users = user_data($opts);
     $table = array(
         'id' => ''
         , 'class' => ''
@@ -1313,6 +1314,7 @@ function user_table ($opts) {
         )
         , 'rows' => array()
     );
+    $users = user_data($opts);
     foreach ($users as $user) {
         $user_row = array();
         $user_row[] = $user['username'];
