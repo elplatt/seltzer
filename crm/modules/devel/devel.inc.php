@@ -33,11 +33,11 @@ function devel_revision () {
  * @param &$page_data Reference to data about the page being rendered.
  * @param $page_name The name of the page being rendered.
  */
-function devel_page (&$page_data, $page_name) {
+function devel_page (&$page_data, $page_name, $options = array()) {
     switch ($page_name) {
         case 'contact':
             // Capture contact id
-            $cid = $_GET['cid'];
+            $cid = isset($options['cid']) ? $options['cid'] : '';
             if (empty($cid)) {
                 return;
             }
@@ -45,8 +45,9 @@ function devel_page (&$page_data, $page_name) {
                 return;
             }
             $contact = crm_get_one('contact', array('cid'=>$cid));
+            unset($contact['user']['hash'], $contact['user']['salt']);
             // Add devel tab
-            page_add_content_top($page_data, '<pre>' . print_r($contact, true) . '</pre>', 'Devel');
+            page_add_content_top($page_data, '<pre>' . crm_escape(print_r($contact, true)) . '</pre>', 'Devel');
             break;
     }
 }

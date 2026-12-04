@@ -161,8 +161,8 @@ function module_install () {
     ";
     $res = mysqli_query($db_connect, $sql);
     if (!$res) die(mysqli_error($db_connect));
-    $salt = user_salt();
-    $esc_hash = mysqli_real_escape_string($db_connect, user_hash($_POST['password'], $salt));
+    list($hash, $salt) = user_password_hash($_POST['password']);
+    $esc_hash = mysqli_real_escape_string($db_connect, $hash);
     $esc_salt = mysqli_real_escape_string($db_connect, $salt);
     $sql = "
         INSERT INTO `user`
@@ -315,7 +315,10 @@ function command_module_install () {
  * @return The url to redirect to on completion.
  */
 function command_module_upgrade () {
-    global $esc_post;
+    if (!user_access('module_upgrade')) {
+        error_register('Permission denied: module_upgrade');
+        return crm_url();
+    }
     // Create tables
     $res = module_upgrade();
     if (!$res) {
@@ -336,14 +339,14 @@ function module_init () {
         if (function_exists($style_func)) {
             $stylesheets = call_user_func($style_func);
             foreach ($stylesheets as $sheet) {
-                $core_stylesheets[] = "include/$module/$sheet";
+                $core_stylesheets[] = "modules/$module/$sheet";
             }
         }
         $script_func = $module . '_scripts';
         if (function_exists($script_func)) {
             $scripts = call_user_func($script_func);
             foreach ($scripts as $script) {
-                $core_scripts[] = "include/$module/$script";
+                $core_scripts[] = "modules/$module/$script";
             }
         }
     }

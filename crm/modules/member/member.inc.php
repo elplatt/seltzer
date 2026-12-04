@@ -25,7 +25,7 @@
  * this number.
  */
 function member_revision () {
-    return 9;
+    return 11;
 }
 
 /**
@@ -49,6 +49,7 @@ function member_permissions () {
         , 'member_plan_edit'
         , 'member_membership_view'
         , 'member_membership_edit'
+        , 'member_member'
     );
 }
 

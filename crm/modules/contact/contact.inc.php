@@ -25,7 +25,7 @@
  * this number.
  */
 function contact_revision () {
-    return 3;
+    return 4;
 }
 
 /**
@@ -69,6 +69,13 @@ function contact_install ($old_revision = 0) {
                 , `emergencyPhone` varchar(16) NOT NULL
                 , PRIMARY KEY (`cid`)
             ) ENGINE=MyISAM DEFAULT CHARSET=utf8 AUTO_INCREMENT=1 ;
+        ";
+        $res = mysqli_query($db_connect, $sql);
+        if (!$res) crm_error(mysqli_error($db_connect));
+    }
+    if ($old_revision < 4) {
+        $sql = "
+            ALTER TABLE `contact` ENGINE=InnoDB, CONVERT TO CHARACTER SET utf8mb4;
         ";
         $res = mysqli_query($db_connect, $sql);
         if (!$res) crm_error(mysqli_error($db_connect));
@@ -194,6 +201,16 @@ function contact_data ($opts = array()) {
  */
 function contact_save ($contact) {
     global $db_connect;
+    // Check lengths against the contact table
+    $limits = array('firstName' => array('First name', 255), 'middleName' => array('Middle name', 255)
+        , 'lastName' => array('Last name', 255), 'email' => array('Email', 255), 'phone' => array('Phone', 32));
+    foreach ($limits as $field => $limit) {
+        $contact[$field] = isset($contact[$field]) ? trim((string)$contact[$field]) : '';
+        if (strlen($contact[$field]) > $limit[1]) {
+            error_register("Contact not saved: $limit[0] must be $limit[1] characters or fewer");
+            return null;
+        }
+    }
     if (user_id()) {
             $contact['createdBy'] = user_id();
     } else {
@@ -206,7 +223,7 @@ function contact_save ($contact) {
     );
     $escaped = array();
     foreach ($fields as $field) {
-        $escaped[$field] = mysqli_real_escape_string($db_connect, $contact[$field]);
+        $escaped[$field] = mysqli_real_escape_string($db_connect, isset($contact[$field]) ? (string)$contact[$field] : '');
     }
     if (isset($contact['cid'])) {
         // Update contact
@@ -265,26 +282,6 @@ function contact_delete ($cid) {
     message_register('Deleted contact info for: ' . theme('contact_name', $contact));
 }
 
-// Autocomplete functions //////////////////////////////////////////////////////
-
-/**
- * Return a list of contacts matching a text fragment.
- * @param $fragment
- */
-function contact_name_autocomplete ($fragment) {
-    $data = array();
-    if (user_access('contact_view')) {
-        $contacts = crm_get_data('contact', array('filter'=>array('nameLike'=>$fragment)));
-        foreach ($contacts as $contact) {
-            $row = array();
-            $row['value'] = $contact['cid'];
-            $row['label'] = theme('contact_name', $contact);
-            $data[] = $row;
-        }
-    }
-    return $data;
-}
-
 // Table data structures ///////////////////////////////////////////////////////
 
 /**
@@ -341,36 +338,35 @@ function contact_table ($opts = array()) {
             $name_link = theme('contact_name', $contact, true);
             // Construct role info
             $data = user_data(array('cid'=>$contact['cid']));
-            $user = $data[0];
-            $role = implode(", ", $user['roles']);
+            $role = empty($data) ? '' : implode(", ", $data[0]['roles']);
             // Add cells
             if ($export) {
-                $row[] = $contact['cid'];
-                $row[] = $contact['lastName'];
-                $row[] = $contact['firstName'];
-                $row[] = $contact['middleName'];
+                $row[] = crm_escape($contact['cid']);
+                $row[] = crm_escape($contact['lastName']);
+                $row[] = crm_escape($contact['firstName']);
+                $row[] = crm_escape($contact['middleName']);
             } else {
                 $row[] = $name_link;
             }
-            $row[] = $role;
-            $row[] = $contact['email'];
-            $row[] = $contact['phone'];
+            $row[] = crm_escape($role);
+            $row[] = crm_escape($contact['email']);
+            $row[] = crm_escape($contact['phone']);
             if (!($contact['createdBy'] == "Self-Registration")) {
                 $row[] = theme('contact_name', $contact['createdBy'], true);
             } else {
-                $row[] = $contact['createdBy'];
+                $row[] = crm_escape($contact['createdBy']);
             }
-            $row[] = $contact['createdDate'];
-            $row[] = $contact['createdTime'];
+            $row[] = crm_escape($contact['createdDate']);
+            $row[] = crm_escape($contact['createdTime']);
             // Construct ops array
             $ops = array();
             // Add edit op
             if (user_access('contact_edit')) {
-                $ops[] = '<a href=' . crm_url('contact&cid=' . $contact['cid'] . '&tab=edit') . '>edit</a> ';
+                $ops[] = '<a href="' . crm_escape(crm_url('contact&cid=' . $contact['cid'] . '&tab=edit')) . '">edit</a> ';
             }
             // Add delete op
             if (user_access('contact_delete')) {
-                $ops[] = '<a href=' . crm_url('delete&type=contact&amp;id=' . $contact['cid']) . '>delete</a>';
+                $ops[] = '<a href="' . crm_escape(crm_url('delete&type=contact&id=' . $contact['cid'])) . '">delete</a>';
             }
             // Add ops row
             if ($show_ops && !$export && (user_access('contact_edit') || user_access('contact_delete'))) {
@@ -524,6 +520,9 @@ function command_contact_add () {
     );
     // Save to database
     $contact = contact_save($contact);
+    if (empty($contact)) {
+        return crm_url('contacts');
+    }
     $cid = $contact['cid'];
     return crm_url("contact&cid=$cid");
 }
@@ -542,7 +541,7 @@ function command_contact_update () {
     $contact_data = crm_get_data('contact', array('cid'=>$_POST['cid']));
     $contact = $contact_data[0];
     if (empty($contact)) {
-        error_register("No contact for cid: ${_POST['cid']}");
+        error_register('No contact for cid: ' . crm_escape($_POST['cid']));
         return crm_url('contacts');
     }
     // Update contact data
@@ -553,6 +552,9 @@ function command_contact_update () {
     $contact['phone'] = $_POST['phone'];
     // Save changes to database
     $contact = contact_save($contact);
+    if (empty($contact)) {
+        return crm_url('contacts');
+    }
     return crm_url('contacts');
 }
 
@@ -589,14 +591,14 @@ function contact_page_list () {
  * @param &$page_data Reference to data about the page being rendered.
  * @param $page_name The name of the page being rendered.
  */
-function contact_page (&$page_data, $page_name) {
+function contact_page (&$page_data, $page_name, $options = array()) {
     switch ($page_name) {
         case 'contacts':
             // Set page title
             page_set_title($page_data, 'Contacts');
             // Add view tab
             if (user_access('contact_view')) {
-                $view = theme('table', crm_get_table('contact', $opts));
+                $view = theme('table', crm_get_table('contact', array()));
                 page_add_content_top($page_data, $view, 'View');
             }
             // Add add tab
@@ -606,15 +608,19 @@ function contact_page (&$page_data, $page_name) {
             break;
         case 'contact':
             // Capture contact id
-            $cid = $_GET['cid'];
+            $cid = isset($options['cid']) ? $options['cid'] : '';
             if (empty($cid)) {
                 return;
             }
-            if (!user_access('contact_view') && $cid !== user_id()) {
+            if (!user_access('contact_view') && $cid != user_id()) {
                 error_register('Permission denied: contact_view');
                 return;
             }
             $contact_data = crm_get_data('contact', array('cid'=>$cid));
+            if (empty($contact_data)) {
+                error_register('Contact not found');
+                return;
+            }
             $contact = $contact_data[0];
             // Set page title
             page_set_title($page_data, theme('contact_name', $contact));
@@ -647,6 +653,25 @@ function contact_page (&$page_data, $page_name) {
 // Themeing ////////////////////////////////////////////////////////////////////
 
 /**
+ * Build a contact's display name as plain (unescaped) text.
+ * @param $contact The contact data structure or cid.
+ * @return The name string, or '' if there is no such contact.
+ */
+function contact_plain_name ($contact) {
+    if (!is_array($contact)) {
+        $contact = crm_get_one('contact', array('cid'=>$contact));
+    }
+    if (empty($contact)) {
+        return '';
+    }
+    $name = "$contact[lastName], $contact[firstName]";
+    if (!empty($contact['middleName'])) {
+        $name .= " $contact[middleName]";
+    }
+    return $name;
+}
+
+/**
  * Theme a contact's name.
  * @param $contact The contact data structure or cid.
  * @param $link True if the name should be a link (default: false).
@@ -658,13 +683,11 @@ function theme_contact_name ($contact, $link = false, $path = 'contact') {
     if (!is_array($contact)) {
         $contact = crm_get_one('contact', array('cid'=>$contact));
     }
-    $first = $contact['firstName'];
-    $middle = $contact['middleName'];
-    $last = $contact['lastName'];
-    $name = "$last, $first";
-    if (!empty($middle)) {
-        $name .= " $middle";
+    if (empty($contact)) {
+        return '';
     }
+    // Names are user-supplied, so escape them for HTML output
+    $name = htmlspecialchars(contact_plain_name($contact), ENT_NOQUOTES | ENT_SUBSTITUTE, 'UTF-8');
     if ($link) {
         $url_opts = array('query' => array('cid' => $contact['cid']));
         $name = crm_link($name, $path, $url_opts);

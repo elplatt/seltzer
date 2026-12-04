@@ -25,7 +25,7 @@
  * this number.
  */
 function amazon_payment_revision () {
-    return 1;
+    return 2;
 }
 
 /**
@@ -58,6 +58,18 @@ function amazon_payment_install($old_revision = 0) {
         $res = mysqli_query($db_connect, $sql);
         if (!$res) crm_error(mysqli_error($db_connect));
     }
+    if ($old_revision < 2) {
+        $sql = "
+            ALTER TABLE `payment_amazon` ENGINE=InnoDB, CONVERT TO CHARACTER SET utf8mb4;
+        ";
+        $res = mysqli_query($db_connect, $sql);
+        if (!$res) crm_error(mysqli_error($db_connect));
+        $sql = "
+            ALTER TABLE `contact_amazon` ENGINE=InnoDB, CONVERT TO CHARACTER SET utf8mb4;
+        ";
+        $res = mysqli_query($db_connect, $sql);
+        if (!$res) crm_error(mysqli_error($db_connect));
+    }
 }
 
 // DB to Object mapping ////////////////////////////////////////////////////////
@@ -72,12 +84,14 @@ function amazon_payment_install($old_revision = 0) {
 function amazon_payment_data_alter ($type, $data = array(), $opts = array()) {
     switch ($type) {
         case 'payment':
-            // Get amazon payments
+            // Get Amazon payments
             $pmtids = array();
             foreach ($data as $payment) { $pmtids[] = $payment['pmtid']; }
-            $opts = array('pmtid' => $pmtids);
-            $amazon_payment_map = crm_map(crm_get_data('amazon_payment', $opts), 'pmtid');
-            // Add amazon data to each payment data
+            if (empty($pmtids)) {
+                break;
+            }
+            $amazon_payment_map = crm_map(crm_get_data('amazon_payment', array('pmtid' => $pmtids)), 'pmtid');
+            // Add Amazon data to each payment data
             foreach ($data as $i => $payment) {
                 if (array_key_exists($payment['pmtid'], $amazon_payment_map)) {
                     $data[$i]['amazon'] = $amazon_payment_map[$payment['pmtid']];
@@ -88,10 +102,13 @@ function amazon_payment_data_alter ($type, $data = array(), $opts = array()) {
 }
 
 /**
- * Return data for one or more amazon payments.
+ * Return data for one or more Amazon payments.
+ * @param $opts An associative array of options, possible keys are:
+ *   'pmtid' A payment id, or an array of payment ids.
+ * @return An array with each element representing a single Amazon payment.
  */
 function amazon_payment_data ($opts = array()) {
-    global $db_connect;
+    $params = array();
     $sql = "
         SELECT `pmtid`, `amazon_name`
         FROM `payment_amazon`
@@ -99,182 +116,168 @@ function amazon_payment_data ($opts = array()) {
     ";
     if (isset($opts['pmtid'])) {
         if (is_array($opts['pmtid'])) {
-            $terms = array();
-            foreach ($opts['pmtid'] as $id) { $terms[] = mysqli_real_escape_string($db_connect, $id); }
+            if (empty($opts['pmtid'])) {
+                return array();
+            }
             $sql .= "
-                AND `pmtid` IN (" . join(',', $terms) . ")
+                AND `pmtid` IN (" . implode(',', array_fill(0, count($opts['pmtid']), '?')) . ")
             ";
+            foreach ($opts['pmtid'] as $id) {
+                $params[] = (string)$id;
+            }
         } else {
-            $esc_pmtid = mysqli_real_escape_string($db_connect, $opts['pmtid']);
             $sql .= "
-                AND `pmtid`='$esc_pmtid'
+                AND `pmtid`=?
             ";
+            $params[] = (string)$opts['pmtid'];
         }
     }
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    // Read from database and store in a structure
-    $amazon_payment_data = array();
-    while ($db_row = mysqli_fetch_assoc($res)) {
-        $amazon_payment_data[] = $db_row;
-    }
-    return $amazon_payment_data;
-};
+    return crm_db_select($sql, $params);
+}
 
 /**
- * Return data for one or more amazon contacts.
+ * Return data for one or more Amazon contacts.
  * @param $opts An associative array of options, possible keys are:
- *   'cid' If specified, returns all payments assigned to the contact with specified id;
- *   'filter' An array mapping filter names to filter values;
- * @return An array with each element representing a single payment.
+ *   'cid' If specified, returns the Amazon contacts linked to the contact with specified id;
+ *   'filter' An array mapping filter names ('cid' or 'amazon_name') to filter values;
+ * @return An array with each element representing a single Amazon contact.
  */
 function amazon_payment_contact_data ($opts = array()) {
-    global $db_connect;
+    $params = array();
     $sql = "
         SELECT `cid`, `amazon_name`
         FROM `contact_amazon`
         WHERE 1
     ";
-    if (isset($opts['filter'])) {
-        foreach ($opts['filter'] as $filter => $value) {
-            if ($filter === 'amazon_name') {
-                $esc_name = mysqli_real_escape_string($db_connect, $value);
-                $sql .= "
-                    AND `amazon_name`='$esc_name'
-                ";
-            }
+    $filter = (isset($opts['filter']) && is_array($opts['filter'])) ? $opts['filter'] : array();
+    if (isset($opts['cid'])) {
+        $filter['cid'] = $opts['cid'];
+    }
+    foreach ($filter as $name => $value) {
+        if ($name === 'cid' || $name === 'amazon_name') {
+            $sql .= "
+                AND `$name`=?
+            ";
+            $params[] = (string)$value;
         }
     }
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    $names = array();
-    $row = mysqli_fetch_assoc($res);
-    while ($row) {
-        $name = array(
-            'cid' => $row['cid']
-            , 'amazon_name' => $row['amazon_name']
-        );
-        $names[] = $name;
-        $row = mysqli_fetch_assoc($res);
-    }
-    return $names;
+    $sql .= "
+        ORDER BY `amazon_name` ASC
+    ";
+    return crm_db_select($sql, $params);
 }
 
 // Contact & Payment addition, deletion, update ////////////////////////////////
 
 /**
- * Save an amazon contact. If the name is already in the database,
+ * Save an Amazon contact. If the name is already in the database,
  * the mapping is updated. When updating the mapping, any fields that are not
  * set are not modified.
+ * @param $contact An array with 'amazon_name' and 'cid' elements.
+ * @return true if the link was saved.
  */
 function amazon_payment_contact_save ($contact) {
-    global $db_connect;
-    $esc_name = mysqli_real_escape_string($db_connect, $contact['amazon_name']);
-    $esc_cid = mysqli_real_escape_string($db_connect, $contact['cid']);
-    // Check whether the amazon contact already exists in the database
-    $sql = "
-        SELECT *
+    $value = isset($contact['amazon_name']) ? trim((string)$contact['amazon_name']) : '';
+    if ($value === '') {
+        return false;
+    }
+    if (strlen($value) > 255) {
+        error_register('Amazon name must be 255 characters or fewer');
+        return false;
+    }
+    $has_cid = isset($contact['cid']) && $contact['cid'] !== '';
+    if ($has_cid && !crm_get_one('contact', array('cid' => $contact['cid']))) {
+        error_register('Amazon contact not saved: contact not found');
+        return false;
+    }
+    // Check whether the Amazon contact already exists in the database
+    $rows = crm_db_select("
+        SELECT `cid`
         FROM `contact_amazon`
-        WHERE `amazon_name` = '$esc_name'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    $row = mysqli_fetch_assoc($res);
-    if ($row) {
-        // Name is already in database, update if the cid is set
-        if (isset($contact['cid'])) {
-            $sql = "
+        WHERE `amazon_name`=?
+    ", array($value));
+    if (!empty($rows)) {
+        // Already in database, update if the cid is set
+        if ($has_cid) {
+            crm_db_execute("
                 UPDATE `contact_amazon`
-                SET `cid`='$esc_cid'
-                WHERE `amazon_name`='$esc_name'
-            ";
-            $res = mysqli_query($db_connect, $sql);
-            if (!$res) crm_error(mysqli_error($db_connect));
+                SET `cid`=?
+                WHERE `amazon_name`=?
+            ", array((string)$contact['cid'], $value));
         }
     } else {
-        // Name is not in database, insert new
-        $sql = "
+        // Not in database, insert new
+        crm_db_execute("
             INSERT INTO `contact_amazon`
             (`amazon_name`, `cid`)
             VALUES
-            ('$esc_name', '$esc_cid')
-        ";
-        $res = mysqli_query($db_connect, $sql);
-        if (!$res) crm_error(mysqli_error($db_connect));
+            (?, ?)
+        ", array($value, $has_cid ? (string)$contact['cid'] : '0'));
     }
+    return true;
 }
 
 /**
- * Delete an amazon contact.
+ * Delete an Amazon contact.
  * @param $amazon_payment_contact The amazon_payment_contact data structure to delete, must have a 'cid' element.
  */
 function amazon_payment_contact_delete ($amazon_payment_contact) {
-    global $db_connect;
-    $esc_cid = mysqli_real_escape_string($db_connect, $amazon_payment_contact['cid']);
-    $sql = "
-        DELETE FROM `contact_amazon`
-        WHERE `cid`='$esc_cid'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    if (mysqli_affected_rows($db_connect) > 0) {
-        message_register("Deleted Amazon contact info for: " . theme('contact_name', $esc_cid));
+    if (empty($amazon_payment_contact['cid'])) {
+        return;
     }
-    return crm_url('amazon-admin');
+    $name = theme('contact_name', $amazon_payment_contact['cid']);
+    $deleted = crm_db_execute("
+        DELETE FROM `contact_amazon`
+        WHERE `cid`=?
+    ", array((string)$amazon_payment_contact['cid']));
+    if ($deleted > 0) {
+        message_register("Deleted Amazon contact info for: " . $name);
+    }
 }
 
 /**
  * Update amazon_payment data when a payment is updated.
- * @param $contact The contact data array.
+ * @param $payment The payment data array.
  * @param $op The operation being performed.
  */
 function amazon_payment_payment_api ($payment, $op) {
-    global $db_connect;
-    if ($payment['method'] !== 'amazon') {
+    if (!isset($payment['method']) || $payment['method'] !== 'amazon') {
         return $payment;
     }
-    $name = $payment['amazon_name'];
-    $pmtid = $payment['pmtid'];
-    $credit_cid = $payment['credit_cid'];
-    $esc_name = mysqli_real_escape_string($db_connect, $name);
-    $esc_pmtid = mysqli_real_escape_string($db_connect, $pmtid);
-    // Create link between the amazon payment name and contact id
-    $amazon_contact = array();
-    if (isset($payment['amazon_name'])) {
-        $amazon_contact['amazon_name'] = $name;
-    }
-    if (isset($payment['credit_cid'])) {
-        $amazon_contact['cid'] = $credit_cid;
+    $pmtid = (string)$payment['pmtid'];
+    // The name is only changed when it is given
+    $has_value = isset($payment['amazon_name']) && trim((string)$payment['amazon_name']) !== '';
+    $value = $has_value ? trim((string)$payment['amazon_name']) : '';
+    // Create link between the Amazon name and contact id
+    $link = array('amazon_name' => $value);
+    if (!empty($payment['credit_cid'])) {
+        $link['cid'] = $payment['credit_cid'];
     }
     switch ($op) {
         case 'insert':
-            $sql = "
+            crm_db_execute("
                 INSERT INTO `payment_amazon`
                 (`pmtid`, `amazon_name`)
                 VALUES
-                ('$esc_pmtid', '$esc_name')
-            ";
-            $res = mysqli_query($db_connect, $sql);
-            if (!$res) crm_error(mysqli_error($db_connect));
-            amazon_payment_contact_save($amazon_contact);
+                (?, ?)
+            ", array($pmtid, $value));
+            amazon_payment_contact_save($link);
             break;
         case 'update':
-            $sql = "
-                UPDATE `payment_amazon`
-                SET `amazon_name` = '$esc_name'
-                WHERE `pmtid` = '$esc_pmtid'
-            ";
-            $res = mysqli_query($db_connect, $sql);
-            if (!$res) crm_error(mysqli_error($db_connect));
-            amazon_payment_contact_save($amazon_contact);
+            if ($has_value) {
+                crm_db_execute("
+                    UPDATE `payment_amazon`
+                    SET `amazon_name`=?
+                    WHERE `pmtid`=?
+                ", array($value, $pmtid));
+                amazon_payment_contact_save($link);
+            }
             break;
         case 'delete':
-            $sql = "
+            crm_db_execute("
                 DELETE FROM `payment_amazon`
-                WHERE `pmtid`='$esc_pmtid'
-            ";
-            $res = mysqli_query($db_connect, $sql);
-            if (!$res) crm_error(mysqli_error($db_connect));
+                WHERE `pmtid`=?
+            ", array($pmtid));
             break;
     }
     return $payment;
@@ -286,9 +289,17 @@ function amazon_payment_payment_api ($payment, $op) {
  * Generate payments contacts table.
  * @param $opts an array of options passed to the amazon_payment_contact_data function
  * @return a table (array) listing the contacts represented by all payments
- *   and their associated amazon name
+ *   and their associated Amazon name
  */
-function amazon_payment_contact_table ($opts) {
+function amazon_payment_contact_table ($opts = array()) {
+    // Check for permissions
+    if (!user_access('payment_view')) {
+        return array();
+    }
+    if (!is_array($opts)) {
+        $opts = array();
+    }
+    $export = !empty($opts['export']);
     $data = crm_get_data('amazon_payment_contact', $opts);
     // Initialize table
     $table = array(
@@ -297,44 +308,28 @@ function amazon_payment_contact_table ($opts) {
         , "rows" => array()
         , "columns" => array()
     );
-    // Check for permissions
-    if (!user_access('payment_view')) {
-        error_register('User does not have permission to view payments');
-        return;
-    }
     // Add columns
     $table['columns'][] = array("title"=>'Full Name');
     $table['columns'][] = array("title"=>'Amazon Name');
     // Add ops column
-    if (!$export && (user_access('payment_edit') || user_access('payment_delete'))) {
+    $show_ops = !$export && user_access('payment_edit');
+    if ($show_ops) {
         $table['columns'][] = array('title'=>'Ops','class'=>'');
     }
     // Add rows
     foreach ($data as $union) {
         $row = array();
-        //first column is the full name associated with the union['cid']
-        $memberopts = array(
-            'cid' => $union['cid'],
-        );
-        $contact = crm_get_one('contact', array('cid'=>$union['cid']));
-        $contactName = '';
-        if (!empty($contact)) {
-            $contactName = theme('contact_name', $contact, true);
+        // First column is the full name associated with the union['cid']
+        $contact = empty($union['cid']) ? array() : crm_get_one('contact', array('cid'=>$union['cid']));
+        if (empty($contact)) {
+            $row[] = '';
+        } else {
+            $row[] = $export ? crm_escape(contact_plain_name($contact)) : theme('contact_name', $contact, true);
         }
-        $row[] = $contactName;
         // Second column is union['amazon_name']
-        $row[] = $union['amazon_name'];
-        if (!$export && (user_access('payment_edit') || user_access('payment_delete'))) {
-            // Construct ops array
-            $ops = array();
-            // Add edit op
-            // TODO
-            // Add delete op
-            if (user_access('payment_delete')) {
-                $ops[] = '<a href="' . crm_url('delete&type=amazon_payment_contact&id=' . $contact['cid']) . '">delete</a>';
-            }
-            // Add ops row
-            $row[] = join(' ', $ops);
+        $row[] = crm_escape($union['amazon_name']);
+        if ($show_ops) {
+            $row[] = empty($union['cid']) ? '' : '<a href="' . crm_escape(crm_url('delete&type=amazon_payment_contact&id=' . (int)$union['cid'])) . '">delete</a>';
         }
         // Save row array into the $table structure
         $table['rows'][] = $row;
@@ -358,9 +353,14 @@ function amazon_payment_page (&$page_data, $page_name, $options) {
             }
             break;
         case 'amazon-admin':
+            if (!user_access('payment_view')) {
+                return;
+            }
             page_set_title($page_data, 'Administer Amazon Contacts');
-            page_add_content_top($page_data, theme('table', crm_get_table('amazon_payment_contact', array('show_export'=>true)), 'View'));
-            page_add_content_top($page_data, theme('form', crm_get_form('amazon_payment_contact_add')), 'Add');
+            page_add_content_top($page_data, theme('table', crm_get_table('amazon_payment_contact', array('show_export'=>true))), 'View');
+            if (user_access('payment_edit')) {
+                page_add_content_top($page_data, theme('form', crm_get_form('amazon_payment_contact_add')), 'Add');
+            }
             break;
     }
 }
@@ -371,6 +371,9 @@ function amazon_payment_page (&$page_data, $page_name, $options) {
  * @return an amazon payments import form structure.
  */
 function amazon_payment_import_form () {
+    if (!user_access('payment_edit')) {
+        return null;
+    }
     return array(
         'type' => 'form'
         , 'method' => 'post'
@@ -408,7 +411,7 @@ function amazon_payment_import_form () {
 function amazon_payment_contact_add_form () {
     // Ensure user is allowed to edit amazon contacts
     if (!user_access('payment_edit')) {
-        return crm_url('amazon-admin');
+        return null;
     }
     // Create form structure
     $form = array(
@@ -429,7 +432,7 @@ function amazon_payment_contact_add_form () {
                         'type' => 'text'
                         , 'label' => "Member's Name"
                         , 'name' => 'cid'
-                        , 'autocomplete' => 'contact_name'
+                        , 'autocomplete' => 'payment_contact'
                     )
                     , array(
                         'type' => 'submit'
@@ -443,27 +446,33 @@ function amazon_payment_contact_add_form () {
 }
 
 /**
- * Return the delete amazon contact form structure.
- * @param $cid The cid of the amazon contact to delete.
+ * Return the delete Amazon contact form structure.
+ * @param $cid The cid of the Amazon contact to delete.
  * @return The form structure.
  */
 function amazon_payment_contact_delete_form ($cid) {
-    // Ensure user is allowed to delete amazon contacts
+    // Ensure user is allowed to delete Amazon contacts
     if (!user_access('payment_edit')) {
-        return crm_url('amazon-admin');
+        return null;
     }
-    // Get amazon contact data
-    $data = crm_get_data('amazon_payment_contact', array('cid'=>$cid));
-    $amazon_payment_contact = $data[0];
-    // Construct amazon contact name
-    $amazon_payment_contact_name = "amazon contact:$amazon_payment_contact[cid] name:$amazon_payment_contact[amazon_name]";
+    // Get Amazon contact data
+    $data = empty($cid) ? array() : crm_get_data('amazon_payment_contact', array('cid'=>$cid));
+    if (empty($data)) {
+        return null;
+    }
+    $values = array();
+    foreach ($data as $row) {
+        $values[] = $row['amazon_name'];
+    }
+    // Construct Amazon contact name
+    $name = crm_escape("Amazon contact:{$data[0]['cid']} name:" . implode(', ', $values));
     // Create form structure
     $form = array(
         'type' => 'form'
         , 'method' => 'post'
         , 'command' => 'amazon_payment_contact_delete'
         , 'hidden' => array(
-            'cid' => $amazon_payment_contact['cid']
+            'cid' => $data[0]['cid']
         )
         , 'fields' => array(
             array(
@@ -472,7 +481,7 @@ function amazon_payment_contact_delete_form ($cid) {
                 , 'fields' => array(
                     array(
                         'type' => 'message'
-                        , 'value' => '<p>Are you sure you want to delete the amazon contact "' . $amazon_payment_contact_name . '"? This cannot be undone.</p>'
+                        , 'value' => '<p>Are you sure you want to delete the Amazon contact "' . $name . '"? This cannot be undone.</p>'
                     )
                     , array(
                         'type' => 'submit'
@@ -494,13 +503,16 @@ function amazon_payment_contact_delete_form ($cid) {
 function amazon_payment_form_alter ($form, $form_id) {
     if ($form_id === 'payment_edit') {
         // Modify amazon payments only
+        if (empty($form['data']['payment'])) {
+            return $form;
+        }
         $payment = $form['data']['payment'];
         if ($payment['method'] !== 'amazon') {
             return $form;
         }
-        $amazon_payment = $payment['amazon'];
+        $amazon_payment = isset($payment['amazon']) ? $payment['amazon'] : array();
         if (empty($amazon_payment)) {
-            error_register("Payment type 'amazon' but no associated data for payment:$payment[pmtid].");
+            error_register("Payment type 'amazon' but no associated data for payment:" . (int)$payment['pmtid'] . ".");
             return $form;
         }
         // Loop through all fields in the form
@@ -519,7 +531,7 @@ function amazon_payment_form_alter ($form, $form_id) {
                 for ($j = 0; $j < count($fieldset['fields']); $j++) {
                     // Since the payment is generated by a module,
                     // users shouldn't be able to change the method
-                    if ($fieldset['fields'][$j]['name'] === 'method') {
+                    if (isset($fieldset['fields'][$j]['name']) && $fieldset['fields'][$j]['name'] === 'method') {
                         $form['fields'][$i]['fields'][$j]['options'] = array('amazon' => 'Amazon');
                         $form['fields'][$i]['fields'][$j]['value'] = 'amazon';
                     }
@@ -541,7 +553,7 @@ function command_amazon_payment_import () {
         error_register('User does not have permission: payment_edit');
         return crm_url('payments');
     }
-    if (!array_key_exists('payment-file', $_FILES)) {
+    if (!array_key_exists('payment-file', $_FILES) || empty($_FILES['payment-file']['tmp_name'])) {
         error_register('No payment file uploaded');
         return crm_url('payments&tab=import');
     }
@@ -549,10 +561,13 @@ function command_amazon_payment_import () {
     $data = csv_parse($csv);
     $count = 0;
     message_register("Processing " . count($data) . " row(s)");
+    $columns = array('Type', 'To/From', 'Status', 'Transaction ID', 'Amount', 'Date', 'Name', 'notes');
     foreach ($data as $row) {
+        // Columns missing from the file are blank
+        $row += array_fill_keys($columns, '');
         // Ignore withdrawals, holds, and failures
         if (strtolower($row['Type']) !== 'payment') {
-            message_register("Ignoring row of type: " . $row['Type']);
+            message_register("Ignoring row of type: " . crm_escape($row['Type']));
             continue;
         }
         if (strtolower($row['To/From']) !== 'from') {
@@ -560,23 +575,27 @@ function command_amazon_payment_import () {
             continue;
         }
         if (strtolower($row['Status']) !== 'completed') {
-            message_register("Ignoring payment with status: " . $row['Status']);
+            message_register("Ignoring payment with status: " . crm_escape($row['Status']));
             continue;
         }
         // Skip transactions that have already been imported
         $payment_opts = array(
             'filter' => array('confirmation' => $row['Transaction ID'])
         );
-        $data = payment_data($payment_opts);
-        if (count($data) > 0) {
-            message_register("Skipping previously imported payment: " . $row['Transaction ID']);
+        if (count(payment_data($payment_opts)) > 0) {
+            message_register("Skipping previously imported payment: " . crm_escape($row['Transaction ID']));
+            continue;
+        }
+        $time = strtotime($row['Date']);
+        if ($time === false) {
+            error_register("Skipping payment " . crm_escape($row['Transaction ID']) . ": unknown date " . crm_escape($row['Date']));
             continue;
         }
         // Parse value
         $value = payment_parse_currency($row['Amount']);
         // Create payment object
         $payment = array(
-            'date' => date('Y-m-d', strtotime($row['Date']))
+            'date' => date('Y-m-d', $time)
             , 'code' => $value['code']
             , 'value' => $value['value']
             , 'description' => $row['Name'] . ' Amazon Payment'
@@ -592,38 +611,57 @@ function command_amazon_payment_import () {
             $payment['credit_cid'] = $contact_data[0]['cid'];
         }
         // Save the payment
-        $payment = payment_save($payment);
-        $count++;
+        if (payment_save($payment)) {
+            $count++;
+        }
     }
     message_register("Successfully imported $count payment(s)");
     return crm_url('payments');
 }
 
 /**
- * Add an amazon contact.
+ * Add an Amazon contact.
  * @return The url to display on completion.
  */
 function command_amazon_payment_contact_add () {
-    amazon_payment_contact_save($_POST);
+    if (!user_access('payment_edit')) {
+        error_register('Permission denied: payment_edit');
+        return crm_url('amazon-admin');
+    }
+    $link = array(
+        'amazon_name' => isset($_POST['amazon_name']) ? $_POST['amazon_name'] : ''
+        , 'cid' => isset($_POST['cid']) ? (int)$_POST['cid'] : 0
+    );
+    if (trim((string)$link['amazon_name']) === '' || empty($link['cid'])) {
+        error_register('Amazon name and member are required');
+        return crm_url('amazon-admin&tab=add');
+    }
+    if (amazon_payment_contact_save($link)) {
+        message_register('Amazon contact saved');
+    }
     return crm_url('amazon-admin');
 }
 
 /**
- * Delete an amazon contact.
- * @param $amazon_payment_contact The amazon_payment_contact data structure to delete, must have a 'cid' element.
+ * Delete an Amazon contact.
+ * @return The url to display on completion.
  */
 function command_amazon_payment_contact_delete () {
-    amazon_payment_contact_delete($_POST);
+    if (!user_access('payment_edit')) {
+        error_register('Permission denied: payment_edit');
+        return crm_url('amazon-admin');
+    }
+    amazon_payment_contact_delete(array('cid' => isset($_POST['cid']) ? (int)$_POST['cid'] : 0));
     return crm_url('amazon-admin');
 }
 
 // Themes //////////////////////////////////////////////////////////////////////
 
 /**
- * Return themed html for amazon admin links.
+ * Return themed html for Amazon admin links.
  */
 function theme_amazon_payment_admin () {
-    return '<p><a href=' . crm_url('amazon-admin') . '>Administer</a></p>';
+    return '<p><a href="' . crm_escape(crm_url('amazon-admin')) . '">Administer</a></p>';
 }
 
 /**
@@ -670,25 +708,13 @@ function theme_amazon_payment_button ($cid, $params = array()) {
     $host = 'authorize.payments.amazon.com';
     $path = '/pba/paypipeline';
     $params['signature'] = amazon_payment_signature($params, $host, $path, 'POST');
-    $html = <<<EOF
-<form action ="https://authorize.payments.amazon.com/pba/paypipeline" method="POST"/>
-<input type="image" src="https://authorize.payments.amazon.com/pba/images/SLPayNowWithLogo.png" border="0"/>
-<input type="hidden" name="accessKey" value="$params[accessKey]"/>
-<input type="hidden" name="amount" value="$params[amount]"/>
-<input type="hidden" name="collectShippingAddress" value="$params[collectShippingAddress]"/>
-<input type="hidden" name="description" value="$params[description]"/>
-<input type="hidden" name="signatureMethod" value="$params[signatureMethod]"/>
-<input type="hidden" name="referenceId" value="$params[referenceId]"/>
-<input type="hidden" name="immediateReturn" value="$params[immediateReturn]"/>
-<input type="hidden" name="returnUrl" value="$params[returnUrl]"/>
-<input type="hidden" name="abandonUrl" value="$params[abandonUrl]"/>
-<input type="hidden" name="processImmediate" value="$params[processImmediate]"/>
-<input type="hidden" name="ipnUrl" value="$params[ipnUrl]"/>
-<input type="hidden" name="cobrandingStyle" value="$params[cobrandingStyle]"/>
-<input type="hidden" name="signatureVersion" value="$params[signatureVersion]"/>
-<input type="hidden" name="signature" value="$params[signature]"/>
-</form>
-EOF;
+    $html = '<form action="https://authorize.payments.amazon.com/pba/paypipeline" method="POST">';
+    $html .= '<input type="image" src="https://authorize.payments.amazon.com/pba/images/SLPayNowWithLogo.png" border="0"/>';
+    $fields = array('accessKey', 'amount', 'collectShippingAddress', 'description', 'signatureMethod', 'referenceId', 'immediateReturn', 'returnUrl', 'abandonUrl', 'processImmediate', 'ipnUrl', 'cobrandingStyle', 'signatureVersion', 'signature');
+    foreach ($fields as $field) {
+        $html .= '<input type="hidden" name="' . $field . '" value="' . crm_escape($params[$field]) . '"/>';
+    }
+    $html .= '</form>';
     return $html;
 }
 

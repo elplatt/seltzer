@@ -229,4 +229,55 @@ function member_install($old_revision = 0) {
             }
         }
     }
+    if ($old_revision < 10) {
+        $sql = "
+            ALTER TABLE `member` ENGINE=InnoDB, CONVERT TO CHARACTER SET utf8mb4;
+        ";
+        $res = mysqli_query($db_connect, $sql);
+        if (!$res) crm_error(mysqli_error($db_connect));
+        $sql = "
+            ALTER TABLE `membership` ENGINE=InnoDB, CONVERT TO CHARACTER SET utf8mb4;
+        ";
+        $res = mysqli_query($db_connect, $sql);
+        if (!$res) crm_error(mysqli_error($db_connect));
+        $sql = "
+            ALTER TABLE `plan` ENGINE=InnoDB, CONVERT TO CHARACTER SET utf8mb4;
+        ";
+        $res = mysqli_query($db_connect, $sql);
+        if (!$res) crm_error(mysqli_error($db_connect));
+    }
+    if ($old_revision < 11) {
+        // Member details default to blank, so a member row can be added
+        // with just a cid (e.g. when the member role is given to a user)
+        $sql = "
+            ALTER TABLE `member`
+                MODIFY `emergencyName` varchar(255) NOT NULL DEFAULT ''
+                , MODIFY `emergencyPhone` varchar(16) NOT NULL DEFAULT ''
+                , MODIFY `emergencyRelation` varchar(255) NOT NULL DEFAULT ''
+                , MODIFY `address1` varchar(255) NOT NULL DEFAULT ''
+                , MODIFY `address2` varchar(255) NOT NULL DEFAULT ''
+                , MODIFY `address3` varchar(255) NOT NULL DEFAULT ''
+                , MODIFY `town_city` varchar(255) NOT NULL DEFAULT ''
+                , MODIFY `zipcode` varchar(255) NOT NULL DEFAULT ''
+            ;
+        ";
+        $res = mysqli_query($db_connect, $sql);
+        if (!$res) crm_error(mysqli_error($db_connect));
+        // The member role marks a contact as a member
+        $default_perms = array(
+            'member' => array('member_member')
+        );
+        foreach ($default_perms as $role => $perms) {
+            $rows = crm_db_select("SELECT `rid` FROM `role` WHERE `name`=?", array($role));
+            if (empty($rows)) {
+                continue;
+            }
+            foreach ($perms as $perm) {
+                $existing = crm_db_select("SELECT `rid` FROM `role_permission` WHERE `rid`=? AND `permission`=?", array((string)$rows[0]['rid'], $perm));
+                if (empty($existing)) {
+                    crm_db_execute("INSERT INTO `role_permission` (`rid`, `permission`) VALUES (?, ?)", array((string)$rows[0]['rid'], $perm));
+                }
+            }
+        }
+    }
 }

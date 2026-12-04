@@ -25,7 +25,7 @@
  * this number.
  */
 function payment_revision () {
-    return 1;
+    return 2;
 }
 
 /**
@@ -98,6 +98,13 @@ function payment_install($old_revision = 0) {
             }
         }
     }
+    if ($old_revision < 2) {
+        $sql = "
+            ALTER TABLE `payment` ENGINE=InnoDB, CONVERT TO CHARACTER SET utf8mb4;
+        ";
+        $res = mysqli_query($db_connect, $sql);
+        if (!$res) crm_error(mysqli_error($db_connect));
+    }
 }
 
 // Utility functions ///////////////////////////////////////////////////////////
@@ -108,67 +115,34 @@ function payment_install($old_revision = 0) {
  * @param $code Optional currency code.
  */
 function payment_parse_currency ($value, $code = null) {
-    if (!isset($code)) {
+    if (empty($code)) {
         $code = get_currency_code() ? get_currency_code() : 'USD';
     }
+    $value = trim((string)$value);
     // Determine sign
     $sign = 1;
     if (preg_match('/^\(.*\)$/', $value) || preg_match('/^\-/', $value)) {
         $sign = -1;
     }
-    // Remove all irrelevant characters
-    switch ($code) {
-        case 'USD':
-            $to_remove = '/[^0-9\.]/';
-            break;
-        case 'GBP':
-            $to_remove = '/[^0-9\.]/';
-            break;
-        case 'EUR':
-            $to_remove = '/[^0-9\.]/';
-            break;
-        default:
-            $to_remove = '//';
-    }
-    $clean_value = preg_replace($to_remove, '', $value);
-    // Split the amount into parts
     $count = 0;
     switch ($code) {
         case 'USD':
-            $parts = explode('\.', $clean_value);
-            $dollars = $parts[0];
-            $count = 100 * $dollars;
-            if (count($parts) > 1 && !empty($parts[1])) {
-                if (strlen($parts[1]) < 2) {
-                    error_register("Warning: parsing of cents failed: '$parts[1]'");
-                }
-                $count += intval($parts[1][0])*10 + intval($parts[1][1]);
-            }
-            break;
         case 'GBP':
-            $parts = explode('\.', $clean_value);
-            $pounds = $parts[0];
-            $count = 100 * $pounds;
-            if (count($parts) > 1 && !empty($parts[1])) {
-                // This assumes there are exactly two digits worth of pence
-                if (strlen($parts[1]) != 2) {
-                    error_register("Warning: parsing of pence failed: '$parts[1]'");
-                }
-                $count += intval($parts[1]);
-            }
-            break;
         case 'EUR':
-            $parts = explode('\.', $clean_value);
-            $euros = $parts[0];
-            $count = 100 * $euros;
-            if (count($parts) > 1 && !empty($parts[1])) {
-                // This assumes there are exactly two digits worth of cents
+            // Remove all irrelevant characters, then split the amount into
+            // whole units and hundredths
+            $clean_value = preg_replace('/[^0-9\.]/', '', $value);
+            $parts = explode('.', $clean_value);
+            $count = 100 * (int)$parts[0];
+            if (count($parts) > 1 && $parts[1] !== '') {
                 if (strlen($parts[1]) != 2) {
-                    error_register("Warning: parsing of cents failed: '$parts[1]'");
+                    error_register('Warning: amount ' . crm_escape($value) . ' does not have two decimal places');
                 }
-                $count += intval($parts[1]);
+                $count += (int)substr(str_pad($parts[1], 2, '0'), 0, 2);
             }
             break;
+        default:
+            $count = (int)preg_replace('/[^0-9]/', '', $value);
     }
     // Construct currency structure
     $currency_value = array(
@@ -287,7 +261,7 @@ function payment_invert_currency ($value) {
  * @return An array with each element representing a single payment.
  */
 function payment_data ($opts = array()) {
-    global $db_connect;
+    $params = array();
     $sql = "
         SELECT
         `pmtid`
@@ -304,41 +278,44 @@ function payment_data ($opts = array()) {
         WHERE 1
     ";
     if (array_key_exists('pmtid', $opts)) {
-        $pmtid = mysqli_real_escape_string($db_connect, $opts['pmtid']);
         $sql .= "
-            AND `pmtid`='$pmtid'
+            AND `pmtid`=?
         ";
+        $params[] = (string)$opts['pmtid'];
     }
     if (array_key_exists('cid', $opts)) {
-        $cid = mysqli_real_escape_string($db_connect, $opts['cid']);
         $sql .= "
-            AND (`debit`='$cid' OR `credit`='$cid')
+            AND (`debit`=? OR `credit`=?)
         ";
+        $params[] = (string)$opts['cid'];
+        $params[] = (string)$opts['cid'];
     }
-    if (array_key_exists('filter', $opts) && !empty($opts['filter'])) {
+    if (array_key_exists('filter', $opts) && is_array($opts['filter'])) {
         foreach($opts['filter'] as $name => $value) {
-            $esc_value = mysqli_real_escape_string($db_connect, $value);
             switch ($name) {
                 case 'confirmation':
                     $sql .= "
-                        AND (`confirmation`='$esc_value')
+                        AND (`confirmation`=?)
                     ";
+                    $params[] = (string)$value;
                     break;
                 case 'credit_cid':
                     $sql .= "
-                        AND (`credit`='$esc_value')
+                        AND (`credit`=?)
                     ";
+                    $params[] = (string)$value;
                     break;
                 case 'debit_cid':
                     $sql .= "
-                        AND (`debit`='$esc_value')
+                        AND (`debit`=?)
                     ";
+                    $params[] = (string)$value;
                     break;
             }
         }
     }
     // Specify the order the results should be returned in
-    if (isset($opts['order'])) {
+    if (isset($opts['order']) && is_array($opts['order'])) {
         $field_list = array();
         foreach ($opts['order'] as $field => $order) {
             $clause = '';
@@ -370,12 +347,9 @@ function payment_data ($opts = array()) {
             ORDER BY `date` DESC, `created` DESC
         ";
     }
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
     $payments = array();
-    $row = mysqli_fetch_assoc($res);
-    while ($row) {
-        $payment = array(
+    foreach (crm_db_select($sql, $params) as $row) {
+        $payments[] = array(
             'pmtid' => $row['pmtid']
             , 'date' => $row['date']
             , 'description' => $row['description']
@@ -387,10 +361,46 @@ function payment_data ($opts = array()) {
             , 'confirmation' => $row['confirmation']
             , 'notes' => $row['notes']
         );
-        $payments[] = $payment;
-        $row = mysqli_fetch_assoc($res);
     }
     return $payments;
+}
+
+/**
+ * Check a payment's values against the payment table.
+ * @param $payment An associative array representing a payment.
+ * @return true if the payment can be saved; otherwise registers an error and
+ *   returns false.
+ */
+function payment_check ($payment) {
+    if ($payment['date'] !== null) {
+        $parts = explode('-', $payment['date']);
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $payment['date']) || !checkdate((int)$parts[1], (int)$parts[2], (int)$parts[0])) {
+            error_register('Payment not saved: date must be in the format YYYY-MM-DD');
+            return false;
+        }
+    }
+    $lengths = array('description' => 255, 'code' => 8, 'method' => 255, 'confirmation' => 255);
+    foreach ($lengths as $field => $length) {
+        if (strlen($payment[$field]) > $length) {
+            error_register("Payment not saved: $field must be $length characters or fewer");
+            return false;
+        }
+    }
+    if (!preg_match('/^-?\d+$/', (string)$payment['value']) || abs((int)$payment['value']) > 8388607) {
+        error_register('Payment not saved: amount is out of range');
+        return false;
+    }
+    foreach (array('credit_cid' => 'Credit', 'debit_cid' => 'Debit') as $field => $label) {
+        if (!preg_match('/^\d+$/', (string)$payment[$field])) {
+            error_register("Payment not saved: $label must be a contact");
+            return false;
+        }
+        if ($payment[$field] !== '0' && !crm_get_one('contact', array('cid' => $payment[$field]))) {
+            error_register("Payment not saved: $label contact not found");
+            return false;
+        }
+    }
+    return true;
 }
 
 /**
@@ -400,10 +410,9 @@ function payment_data ($opts = array()) {
  * the returned array will have a "pmtid" field corresponding to the database id
  * of the new payment.
  * @param $payment An associative array representing a payment.
- * @return A new associative array representing the payment.
+ * @return A new associative array representing the payment, or null on failure.
  */
 function payment_save ($payment) {
-    global $db_connect;
     // Verify permissions and validate input
     if (!user_access('payment_edit')) {
         error_register('Permission denied: payment_edit');
@@ -412,47 +421,57 @@ function payment_save ($payment) {
     if (empty($payment)) {
         return null;
     }
-    if (empty($payment['credit_cid'])) {
-        $payment['credit_cid'] = "0";
+    // Blank contacts are stored as 0, and a blank date as NULL
+    foreach (array('credit_cid', 'debit_cid') as $field) {
+        $payment[$field] = empty($payment[$field]) ? '0' : trim((string)$payment[$field]);
     }
-    if (empty($payment['debit_cid'])) {
-        $payment['debit_cid'] = "0";
+    $payment['date'] = (isset($payment['date']) && trim((string)$payment['date']) !== '') ? trim((string)$payment['date']) : null;
+    foreach (array('description', 'code', 'method', 'confirmation', 'notes') as $field) {
+        $payment[$field] = isset($payment[$field]) ? trim((string)$payment[$field]) : '';
     }
-    // Sanitize input
-    $esc_pmtid = mysqli_real_escape_string($db_connect, $payment['pmtid']);
-    $esc_date = mysqli_real_escape_string($db_connect, $payment['date']);
-    $esc_description = mysqli_real_escape_string($db_connect, $payment['description']);
-    $esc_code = mysqli_real_escape_string($db_connect, $payment['code']);
-    $esc_value = mysqli_real_escape_string($db_connect, $payment['value']);
-    $esc_credit = mysqli_real_escape_string($db_connect, $payment['credit_cid']);
-    $esc_debit = mysqli_real_escape_string($db_connect, $payment['debit_cid']);
-    $esc_method = mysqli_real_escape_string($db_connect, $payment['method']);
-    $esc_confirmation = mysqli_real_escape_string($db_connect, $payment['confirmation']);
-    $esc_notes = mysqli_real_escape_string($db_connect, $payment['notes']);
+    $payment['value'] = isset($payment['value']) ? (string)$payment['value'] : '0';
+    if (!payment_check($payment)) {
+        return null;
+    }
+    $values = array(
+        $payment['date']
+        , $payment['description']
+        , $payment['code']
+        , $payment['value']
+        , $payment['credit_cid']
+        , $payment['debit_cid']
+        , $payment['method']
+        , $payment['confirmation']
+        , $payment['notes']
+    );
     // Query database
     if (array_key_exists('pmtid', $payment) && !empty($payment['pmtid'])) {
         // Payment already exists, update
-        $sql = "
+        if (!crm_get_one('payment', array('pmtid' => $payment['pmtid']))) {
+            error_register('Payment not found');
+            return null;
+        }
+        $values[] = (string)$payment['pmtid'];
+        crm_db_execute("
             UPDATE `payment`
             SET
-            `date`='$esc_date'
-            , `description` = '$esc_description'
-            , `code` = '$esc_code'
-            , `value` = '$esc_value'
-            , `credit` = '$esc_credit'
-            , `debit` = '$esc_debit'
-            , `method` = '$esc_method'
-            , `confirmation` = '$esc_confirmation'
-            , `notes` = '$esc_notes'
+            `date`=?
+            , `description`=?
+            , `code`=?
+            , `value`=?
+            , `credit`=?
+            , `debit`=?
+            , `method`=?
+            , `confirmation`=?
+            , `notes`=?
             WHERE
-            `pmtid` = '$esc_pmtid'
-        ";
-        $res = mysqli_query($db_connect, $sql);
-        if (!$res) crm_error(mysqli_error($db_connect));
+            `pmtid`=?
+        ", $values);
         $payment = module_invoke_api('payment', $payment, 'update');
     } else {
         // Payment does not yet exist, create
-        $sql = "
+        unset($payment['pmtid']);
+        crm_db_execute("
             INSERT INTO `payment` (
                 `date`
                 , `description`
@@ -464,21 +483,9 @@ function payment_save ($payment) {
                 , `confirmation`
                 , `notes`
             )
-            VALUES (
-                '$esc_date'
-                , '$esc_description'
-                , '$esc_code'
-                , '$esc_value'
-                , '$esc_credit'
-                , '$esc_debit'
-                , '$esc_method'
-                , '$esc_confirmation'
-                , '$esc_notes'
-            )
-        ";
-        $res = mysqli_query($db_connect, $sql);
-        if (!$res) crm_error(mysqli_error($db_connect));
-        $payment['pmtid'] = mysqli_insert_id($db_connect);
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ", $values);
+        $payment['pmtid'] = crm_db_insert_id();
         $payment = module_invoke_api('payment', $payment, 'insert');
     }
     return $payment;
@@ -489,19 +496,19 @@ function payment_save ($payment) {
  * @param $pmtid The payment id.
  */
 function payment_delete ($pmtid) {
-    global $db_connect;
     $payment = crm_get_one('payment', array('pmtid'=>$pmtid));
+    if (empty($payment)) {
+        error_register('Payment not found');
+        return;
+    }
     $payment = module_invoke_api('payment', $payment, 'delete');
     // Query database
-    $esc_pmtid = mysqli_real_escape_string($db_connect, $pmtid);
-    $sql = "
+    $deleted = crm_db_execute("
         DELETE FROM `payment`
-        WHERE `pmtid`='$esc_pmtid'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    if (mysqli_affected_rows($db_connect) > 0) {
-        message_register('Deleted payment with id ' . $pmtid);
+        WHERE `pmtid`=?
+    ", array((string)$pmtid));
+    if ($deleted > 0) {
+        message_register('Deleted payment with id ' . (int)$pmtid);
     }
 }
 
@@ -512,94 +519,44 @@ function payment_delete ($pmtid) {
  * @return The associative array mapping cids to payment objects.
  */
 function payment_accounts ($opts = array()) {
-    global $db_connect;
     $cid_to_balance = array();
-    // Get credits
-    $sql = "
-        SELECT `credit`, `code`, SUM(`value`) AS `value`
-        FROM `payment`
-        WHERE `credit` <> 0
-    ";
-    foreach ($opts as $key => $value) {
-        switch ($key) {
-            case 'cid':
-                if (is_array($value)) {
-                    $terms = array();
-                    if (!empty($value)) {
-                        foreach ($value as $cid) {
-                            $terms[] = mysqli_real_escape_string($db_connect, $cid);
-                        }
-                        $sql .= "
-                            AND `credit` IN (" . join(',', $terms) . ")
-                        ";
-                    }
-                } else {
+    // Credits are subtracted from the balance owed, and debits added
+    foreach (array('credit' => -1, 'debit' => 1) as $column => $direction) {
+        $params = array();
+        $sql = "
+            SELECT `$column` AS `cid`, `code`, SUM(`value`) AS `value`
+            FROM `payment`
+            WHERE `$column` <> 0
+        ";
+        if (isset($opts['cid'])) {
+            if (is_array($opts['cid'])) {
+                if (!empty($opts['cid'])) {
                     $sql .= "
-                        AND `credit`=" . mysqli_real_escape_string($db_connect, $value) . "
+                        AND `$column` IN (" . implode(',', array_fill(0, count($opts['cid']), '?')) . ")
                     ";
-                }
-                break;
-        }
-    }
-    $sql .= "
-        GROUP BY `credit`, `code`
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    $db_row = mysqli_fetch_assoc($res);
-    while ($db_row) {
-        $cid = $db_row['credit'];
-        // Subtract all credits from balance owed
-        if (isset($cid_to_balance[$cid])) {
-            $amount = payment_invert_currency($db_row);
-            $cid_to_balance[$cid] = payment_add_currency($amount, $cid_to_balance[$cid]);
-        } else {
-            $cid_to_balance[$cid] = payment_invert_currency($db_row);
-        }
-        $db_row = mysqli_fetch_assoc($res);
-    }
-    // Get debits
-    $sql = "
-        SELECT `debit`, `code`, SUM(`value`) AS `value`
-        FROM `payment`
-        WHERE `debit` <> 0
-    ";
-    foreach ($opts as $key => $value) {
-        switch ($key) {
-            case 'cid':
-                if (is_array($value)) {
-                    $terms = array();
-                    if (!empty($value)) {
-                        foreach ($value as $cid) {
-                            $terms[] = mysqli_real_escape_string($db_connect, $cid);
-                        }
-                        $sql .= "
-                            AND `debit` IN (" . join(',', $terms) . ")
-                        ";
+                    foreach ($opts['cid'] as $cid) {
+                        $params[] = (string)$cid;
                     }
-                } else {
-                    $sql .= "
-                        AND `debit`=" . mysqli_real_escape_string($db_connect, $value) . "
-                    ";
                 }
-                break;
+            } else {
+                $sql .= "
+                    AND `$column`=?
+                ";
+                $params[] = (string)$opts['cid'];
+            }
         }
-    }
-    $sql .= "
-        GROUP BY `debit`, `code`
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    $db_row = mysqli_fetch_assoc($res);
-    while ($db_row) {
-        // Add all debits to balance owed
-        $cid = $db_row['debit'];
-        if (isset($cid_to_balance[$cid])) {
-            $cid_to_balance[$cid] = payment_add_currency($cid_to_balance[$cid], $db_row);
-        } else {
-            $cid_to_balance[$cid] = $db_row;
+        $sql .= "
+            GROUP BY `$column`, `code`
+        ";
+        foreach (crm_db_select($sql, $params) as $db_row) {
+            $cid = $db_row['cid'];
+            $amount = array('code' => $db_row['code'], 'value' => (int)$db_row['value'] * $direction);
+            if (isset($cid_to_balance[$cid])) {
+                $cid_to_balance[$cid] = payment_add_currency($cid_to_balance[$cid], $amount);
+            } else {
+                $cid_to_balance[$cid] = $amount;
+            }
         }
-        $db_row = mysqli_fetch_assoc($res);
     }
     return $cid_to_balance;
 }
@@ -648,20 +605,36 @@ function payment_contact_filter ($filter) {
 // Table data structures ///////////////////////////////////////////////////////
 
 /**
+ * @param $cid_to_contact A map from cid to contact.
+ * @param $cid A contact id, or 0 for none.
+ * @param $export true for plain text.
+ * @return The contact's name for a payment table cell.
+ */
+function payment_table_contact ($cid_to_contact, $cid, $export) {
+    if (empty($cid)) {
+        return '';
+    }
+    $contact = isset($cid_to_contact[$cid]) ? $cid_to_contact[$cid] : array('cid' => $cid);
+    if ($export) {
+        return crm_escape(contact_plain_name($contact));
+    }
+    return theme('contact_name', $contact, true);
+}
+
+/**
  * Return a table structure for a table of payments.
  * @param $opts The options to pass to payment_data().
  * @return The table structure.
  */
-function payment_table ($opts) {
-    // Determine settings
-    $export = false;
-    foreach ($opts as $option => $value) {
-        switch ($option) {
-            case 'export':
-                $export = $value;
-                break;
-        }
+function payment_table ($opts = array()) {
+    if (!user_access('payment_view')) {
+        return array();
     }
+    if (!is_array($opts)) {
+        $opts = array();
+    }
+    // Determine settings
+    $export = !empty($opts['export']);
     // Get payment data
     $data = crm_get_data('payment', $opts);
     if (count($data) < 1) {
@@ -673,9 +646,10 @@ function payment_table ($opts) {
         $cids[$payment['credit_cid']] = true;
         $cids[$payment['debit_cid']] = true;
     }
+    unset($cids[0]);
     $cids = array_keys($cids);
     // Get map from cid to contact
-    $contacts = crm_get_data('contact', array('cid'=>$cids));
+    $contacts = empty($cids) ? array() : crm_get_data('contact', array('cid'=>$cids));
     $cid_to_contact = crm_map($contacts, 'cid');
     // Initialize table
     $table = array(
@@ -685,74 +659,47 @@ function payment_table ($opts) {
         , "columns" => array()
     );
     // Add columns
-    if (user_access('payment_view')) { // Permission check
-        $table['columns'][] = array("title"=>'date');
-        $table['columns'][] = array("title"=>'description');
-        $table['columns'][] = array("title"=>'credit');
-        $table['columns'][] = array("title"=>'debit');
-        $table['columns'][] = array("title"=>'amount charged');
-        $table['columns'][] = array("title"=>'amount paid');
-        $table['columns'][] = array("title"=>'method');
-        $table['columns'][] = array("title"=>'confirmation');
-        $table['columns'][] = array("title"=>'notes');
-    }
+    $table['columns'][] = array("title"=>'date');
+    $table['columns'][] = array("title"=>'description');
+    $table['columns'][] = array("title"=>'credit');
+    $table['columns'][] = array("title"=>'debit');
+    $table['columns'][] = array("title"=>'amount charged');
+    $table['columns'][] = array("title"=>'amount paid');
+    $table['columns'][] = array("title"=>'method');
+    $table['columns'][] = array("title"=>'confirmation');
+    $table['columns'][] = array("title"=>'notes');
     // Add ops column
-    if (!$export && (user_access('payment_edit') || user_access('payment_delete'))) {
+    $show_ops = !$export && (user_access('payment_edit') || user_access('payment_delete'));
+    if ($show_ops) {
         $table['columns'][] = array('title'=>'Ops','class'=>'');
     }
     // Add rows
     foreach ($data as $payment) {
         $row = array();
-        if (user_access('payment_view')) {
-            $row[] = $payment['date'];
-            if(isset($opts['export']) && $opts['export']) {
-                $row[] = strip_tags($payment['description']);
-            } else {
-                $row[] = $payment['description'];
-            }
-            if (array_key_exists('credit_cid', $payment) && $payment['credit_cid']) {
-                $contact = $cid_to_contact[$payment['credit_cid']];
-                if(isset($opts['export']) && $opts['export']) {
-                    $row[] = "{$contact['firstName']} {$contact['lastName']}";
-                } else {
-                    $row[] = theme('contact_name', $contact, true);
-                }
-            } else {
-                $row[] = '';
-            }
-            if ($payment['debit_cid']) {
-                $contact = $cid_to_contact[$payment['debit_cid']];
-                if(isset($opts['export']) && $opts['export']) {
-                    $row[] = "{$contact['firstName']} {$contact['lastName']}";
-                } else {
-                    $row[] = theme('contact_name', $contact, true);
-                }
-            } else {
-                $row[] = '';
-            }
-            if ($payment['value']<=0) {
-                $row[] = payment_format_currency($payment, true);
-            } else {
-                $row[] = '';
-            }
-            if ($payment['value']>=0) {
-                $row[] = payment_format_currency($payment, true);
-            } else {
-                $row[] = '';
-            }
-            $row[] = $payment['method'];
-            $row[] = $payment['confirmation'];
-            $row[] = $payment['notes'];
+        $row[] = crm_escape($payment['date']);
+        $row[] = crm_escape($payment['description']);
+        $row[] = payment_table_contact($cid_to_contact, $payment['credit_cid'], $export);
+        $row[] = payment_table_contact($cid_to_contact, $payment['debit_cid'], $export);
+        if ($payment['value']<=0) {
+            $row[] = crm_escape(payment_format_currency($payment, true));
+        } else {
+            $row[] = '';
         }
-        if (!$export && (user_access('payment_edit') || user_access('payment_delete'))) {
-            // Add ops column
-            // TODO
+        if ($payment['value']>=0) {
+            $row[] = crm_escape(payment_format_currency($payment, true));
+        } else {
+            $row[] = '';
+        }
+        $row[] = crm_escape($payment['method']);
+        $row[] = crm_escape($payment['confirmation']);
+        $row[] = crm_escape($payment['notes']);
+        if ($show_ops) {
             $ops = array();
             if (user_access('payment_edit')) {
-               $ops[] = '<a href=' . crm_url('payment&pmtid=' . $payment['pmtid']) . '>edit</a>';
+               $ops[] = '<a href="' . crm_escape(crm_url('payment&pmtid=' . $payment['pmtid'])) . '">edit</a>';
             }
             if (user_access('payment_delete')) {
-                $ops[] = '<a href=' . crm_url('delete&type=payment&id=' . $payment['pmtid']) . '>delete</a>';
+                $ops[] = '<a href="' . crm_escape(crm_url('delete&type=payment&id=' . $payment['pmtid'])) . '">delete</a>';
             }
             $row[] = join(' ', $ops);
         }
@@ -767,10 +714,14 @@ function payment_table ($opts) {
  *   cid - The id of the contact to display
  * @return A table object.
  */
-function payment_history_table ($opts) {
-    $cid = $opts['cid'];
-    if (!$cid) {
+function payment_history_table ($opts = array()) {
+    $cid = isset($opts['cid']) ? (string)$opts['cid'] : '';
+    if (empty($cid)) {
         error_register('Unable to create payment history: no contact specified');
+        return array();
+    }
+    // Contacts see their own history; staff need payment_view
+    if ($cid != user_id() && !user_access('payment_view')) {
         return array();
     }
     // Show oldest to newest unless otherwise specified
@@ -790,46 +741,41 @@ function payment_history_table ($opts) {
         )
         , 'rows' => array()
     );
-    if (user_access('payment_edit')) {
+    $show_ops = empty($opts['export']) && (user_access('payment_edit') || user_access('payment_delete'));
+    if ($show_ops) {
         $table['columns'][] = array('title' => 'Ops');
     }
     foreach ($payments as $payment) {
-        $contact = '';
-        if ($payment['credit_cid'] === $cid) {
+        // A payment credited to this contact reduces what they owe; the
+        // other party is shown in To/From
+        if ((string)$payment['credit_cid'] === $cid) {
             $payment = payment_invert_currency($payment);
-            if (isset($_GET['debit'])) {
-                $contact = $payment['debit'];
-            }
+            $other = $payment['debit_cid'];
         } else {
-            if (isset($_GET['credit'])) {
-                $contact = $payment['credit'];
-            }
+            $other = $payment['credit_cid'];
         }
-        $contactName = '';
-        if (!empty($contact)) {
-            $contactName = theme_contact_name($contact['cid']);
-        }
+        $contactName = empty($other) ? '' : theme_contact_name($other);
         if (isset($balance)) {
             $balance = payment_add_currency($balance, $payment);
         } else {
             $balance = $payment;
         }
         $row = array();
-        $row[] = $payment['date'];
-        $row[] = $payment['description'];
-        $row[] = payment_format_currency($payment);
-        $row[] = $payment['method'];
+        $row[] = crm_escape($payment['date']);
+        $row[] = crm_escape($payment['description']);
+        $row[] = crm_escape(payment_format_currency($payment));
+        $row[] = crm_escape($payment['method']);
         $row[] = $contactName;
-        $row[] = payment_format_currency($balance);
-        $ops = '';
-        if (user_access('payment_edit')) {
-            $ops .= '<a href=' . crm_url('payment&pmtid=' . $payment['pmtid']) . '>edit</a> ';
-        }
-        if (user_access('payment_delete')) {
-            $ops .= '<a href=' . crm_url('delete&type=payment&id=' . $payment['pmtid']) . '>delete</a>';
-        }
-        if (user_access('payment_edit') || user_access('payment_delete')) {
-            $row[] = $ops;
+        $row[] = crm_escape(payment_format_currency($balance));
+        if ($show_ops) {
+            $ops = array();
+            if (user_access('payment_edit')) {
+                $ops[] = '<a href="' . crm_escape(crm_url('payment&pmtid=' . $payment['pmtid'])) . '">edit</a>';
+            }
+            if (user_access('payment_delete')) {
+                $ops[] = '<a href="' . crm_escape(crm_url('delete&type=payment&id=' . $payment['pmtid'])) . '">delete</a>';
+            }
+            $row[] = join(' ', $ops);
         }
         $table['rows'][] = $row;
     }
@@ -841,10 +787,12 @@ function payment_history_table ($opts) {
  * @param $opts An associative array of options.
  * @return A table object.
  */
-function payment_accounts_table ($opts) {
-    $export = (array_key_exists('export', $opts) && $opts['export']) ? true : false;
+function payment_accounts_table ($opts = array()) {
+    if (!user_access('payment_view')) {
+        return array();
+    }
+    $export = !empty($opts['export']);
     $cids = payment_contact_filter(array('balance_due'=>true));
-    $balances = payment_accounts(array('cid'=>$cids));
     $table = array(
         'columns' => array(
             array('title' => 'Name')
@@ -854,26 +802,28 @@ function payment_accounts_table ($opts) {
         )
         , 'rows' => array()
     );
-    $contacts = crm_get_data('contact', array('cid'=>$cids));
+    $balances = empty($cids) ? array() : payment_accounts(array('cid'=>$cids));
+    $contacts = empty($cids) ? array() : crm_get_data('contact', array('cid'=>$cids));
     $cidToContact = crm_map($contacts, 'cid');
     $total_amount_owed=0;
     foreach ($balances as $cid => $balance) {
         $last_payment = get_last_payment($cid);
         $total_amount_owed += $balance['value'];
         $row = array();
-        $row[] = theme('contact_name', $cid, !$export);
-        $row[] = $cidToContact[$cid]['email'];
-        $row[] = payment_format_currency($balance);
-        $row[] = "${last_payment['date']} (${last_payment['months']} months ago)";
+        $contact = isset($cidToContact[$cid]) ? $cidToContact[$cid] : array('cid' => $cid, 'email' => '');
+        $row[] = $export ? crm_escape(contact_plain_name($contact)) : theme('contact_name', $contact, true);
+        $row[] = crm_escape($contact['email']);
+        $row[] = crm_escape(payment_format_currency($balance));
+        $row[] = empty($last_payment) ? 'never' : crm_escape("{$last_payment['date']} ({$last_payment['months']} months ago)");
         $table['rows'][] = $row;
     }
     $table['rows'][] = array(
         'Total'
         , ''
-        , payment_format_currency(array(
+        , crm_escape(payment_format_currency(array(
             'value' => $total_amount_owed
-            , 'code' => get_currency_code()
-        ))
+            , 'code' => get_currency_code() ? get_currency_code() : 'USD'
+        )))
         , ''
     );
     return $table;
@@ -927,14 +877,14 @@ function payment_add_form () {
                         'type' => 'text'
                         , 'label' => 'Credit'
                         , 'name' => 'credit'
-                        , 'autocomplete' => 'contact_name'
+                        , 'autocomplete' => 'payment_contact'
                         , 'class' => 'focus float'
                     )
                     , array(
                         'type' => 'text'
                         , 'label' => 'Debit'
                         , 'name' => 'debit'
-                        , 'autocomplete' => 'contact_name'
+                        , 'autocomplete' => 'payment_contact'
                         , 'class' => 'float'
                     )
                     , array(
@@ -958,6 +908,7 @@ function payment_add_form () {
                     )
                     , array(
                         'type' => 'textarea'
+                        , 'class' => ''
                         , 'label' => 'Notes'
                         , 'name' => 'notes'
                     )
@@ -980,11 +931,10 @@ function payment_add_form () {
 function payment_edit_form ($pmtid) {
     // Ensure user is allowed to edit payments
     if (!user_access('payment_edit')) {
-        error_register('User does not have permission: payment_edit');
         return null;
     }
     // Get payment data
-    $data = crm_get_data('payment', array('pmtid'=>$pmtid));
+    $data = empty($pmtid) ? array() : crm_get_data('payment', array('pmtid'=>$pmtid));
     if (count($data) < 1) {
         return null;
     }
@@ -993,10 +943,10 @@ function payment_edit_form ($pmtid) {
     $debit = '';
     // Add contact info
     if ($payment['credit_cid']) {
-        $credit = theme('contact_name', $payment['credit_cid']);
+        $credit = contact_plain_name($payment['credit_cid']);
     }
     if ($payment['debit_cid']) {
-        $debit = theme('contact_name', $payment['debit_cid']);
+        $debit = contact_plain_name($payment['debit_cid']);
     }
     // Create form structure
     $form = array(
@@ -1031,7 +981,7 @@ function payment_edit_form ($pmtid) {
                         , 'name' => 'credit_cid'
                         , 'description' => $credit
                         , 'value' => $payment['credit_cid']
-                        , 'autocomplete' => 'contact_name'
+                        , 'autocomplete' => 'payment_contact'
                     )
                     , array(
                         'type' => 'text'
@@ -1039,7 +989,7 @@ function payment_edit_form ($pmtid) {
                         , 'name' => 'debit_cid'
                         , 'description' => $debit
                         , 'value' => $payment['debit_cid']
-                        , 'autocomplete' => 'contact_name'
+                        , 'autocomplete' => 'payment_contact'
                     )
                     , array(
                         'type' => 'text'
@@ -1062,6 +1012,7 @@ function payment_edit_form ($pmtid) {
                     )
                     , array(
                         'type' => 'textarea'
+                        , 'class' => ''
                         , 'label' => 'Notes'
                         , 'name' => 'notes'
                         , 'value' => $payment['notes']
@@ -1085,16 +1036,19 @@ function payment_edit_form ($pmtid) {
  * @return The form structure.
  */
 function payment_delete_form ($pmtid) {
-    // Ensure user is allowed to delete keys
+    // Ensure user is allowed to delete payments
     if (!user_access('payment_delete')) {
         return null;
     }
     // Get data
     $data = crm_get_data('payment', array('pmtid'=>$pmtid));
+    if (empty($pmtid) || empty($data)) {
+        return null;
+    }
     $payment = $data[0];
-    // Construct key name
+    // Construct payment name
     $amount = payment_format_currency($payment);
-    $payment_name = "Payment:$payment[pmtid] - $amount";
+    $payment_name = crm_escape("Payment:{$payment['pmtid']} - $amount");
     if ($payment['credit_cid']) {
         $name = theme('contact_name', $payment['credit_cid']);
         $payment_name .= " - Credit: $name";
@@ -1146,6 +1100,9 @@ function payment_filter_form () {
     // Construct hidden fields to pass GET params
     $hidden = array();
     foreach ($_GET as $key=>$val) {
+        if ($key == 'command' || $key == 'filter' || !is_string($val)) {
+            continue;
+        }
         $hidden[$key] = $val;
     }
     $form = array(
@@ -1216,8 +1173,9 @@ function payment_page (&$page_data, $page_name, $options) {
             break;
         case 'payment':
             page_set_title($page_data, 'Payment');
-            if (user_access('payment_edit')) {
-                $content = theme('form', crm_get_form('payment_edit', $_GET['pmtid']));
+            $pmtid = isset($options['pmtid']) ? $options['pmtid'] : '';
+            if (!empty($pmtid) && user_access('payment_edit')) {
+                $content = theme('form', crm_get_form('payment_edit', $pmtid));
                 page_add_content_top($page_data, $content);
             }
             break;
@@ -1229,8 +1187,9 @@ function payment_page (&$page_data, $page_name, $options) {
             }
             break;
         case 'contact':
-            if (user_id() == $_GET['cid'] || user_access('payment_view')) {
-                $content = theme('table', crm_get_table('payment_history', array('cid' => $_GET['cid'])));
+            $cid = isset($options['cid']) ? $options['cid'] : '';
+            if (!empty($cid) && (user_id() == $cid || user_access('payment_view'))) {
+                $content = theme('table', crm_get_table('payment_history', array('cid' => $cid)));
                 page_add_content_top($page_data, $content, 'Account');
             }
             break;
@@ -1244,20 +1203,26 @@ function payment_page (&$page_data, $page_name, $options) {
  * @return The url to display on completion.
  */
 function command_payment_add() {
-    $value = payment_parse_currency($_POST['amount'], $_POST['code']);
+    // Verify permissions
+    if (!user_access('payment_edit')) {
+        error_register('Permission denied: payment_edit');
+        return crm_url('payments');
+    }
+    $value = payment_parse_currency(isset($_POST['amount']) ? $_POST['amount'] : '', isset($_POST['code']) ? $_POST['code'] : null);
     $payment = array(
-        'date' => $_POST['date']
-        , 'description' => $_POST['description']
+        'date' => isset($_POST['date']) ? $_POST['date'] : ''
+        , 'description' => isset($_POST['description']) ? $_POST['description'] : ''
         , 'code' => $value['code']
         , 'value' => $value['value']
-        , 'credit_cid' => $_POST['credit']
-        , 'debit_cid' => $_POST['debit']
-        , 'method' => $_POST['method']
-        , 'confirmation' => $_POST['confirmation']
-        , 'notes' => $_POST['notes']
+        , 'credit_cid' => isset($_POST['credit']) ? $_POST['credit'] : ''
+        , 'debit_cid' => isset($_POST['debit']) ? $_POST['debit'] : ''
+        , 'method' => isset($_POST['method']) ? $_POST['method'] : ''
+        , 'confirmation' => isset($_POST['confirmation']) ? $_POST['confirmation'] : ''
+        , 'notes' => isset($_POST['notes']) ? $_POST['notes'] : ''
     );
-    $payment = payment_save($payment);
-    message_register('1 payment added.');
+    if (payment_save($payment)) {
+        message_register('1 payment added.');
+    }
     return crm_url('payments');
 }
 
@@ -1271,14 +1236,36 @@ function command_payment_edit() {
         error_register('Permission denied: payment_edit');
         return crm_url('payments');
     }
+    $pmtid = isset($_POST['pmtid']) ? (int)$_POST['pmtid'] : 0;
+    if (empty($pmtid)) {
+        error_register('Payment not found');
+        return crm_url('payments');
+    }
     // Parse and save payment
-    $payment = $_POST;
-    $value = payment_parse_currency($_POST['value'], $_POST['code']);
-    $payment['code'] = $value['code'];
-    $payment['value'] = $value['value'];
-    payment_save($payment);
-    message_register('1 payment updated.');
-    return crm_url('payments');
+    $value = payment_parse_currency(isset($_POST['value']) ? $_POST['value'] : '', isset($_POST['code']) ? $_POST['code'] : null);
+    $payment = array(
+        'pmtid' => $pmtid
+        , 'date' => isset($_POST['date']) ? $_POST['date'] : ''
+        , 'description' => isset($_POST['description']) ? $_POST['description'] : ''
+        , 'code' => $value['code']
+        , 'value' => $value['value']
+        , 'credit_cid' => isset($_POST['credit_cid']) ? $_POST['credit_cid'] : ''
+        , 'debit_cid' => isset($_POST['debit_cid']) ? $_POST['debit_cid'] : ''
+        , 'method' => isset($_POST['method']) ? $_POST['method'] : ''
+        , 'confirmation' => isset($_POST['confirmation']) ? $_POST['confirmation'] : ''
+        , 'notes' => isset($_POST['notes']) ? $_POST['notes'] : ''
+    );
+    // Let other modules read their own fields from the form
+    foreach ($_POST as $key => $val) {
+        if (!array_key_exists($key, $payment) && !in_array($key, array('command', 'csrf_token', 'amount'))) {
+            $payment[$key] = $val;
+        }
+    }
+    if (payment_save($payment)) {
+        message_register('1 payment updated.');
+        return crm_url('payments');
+    }
+    return crm_url("payment&pmtid=$pmtid");
 }
 
 /**
@@ -1286,13 +1273,13 @@ function command_payment_edit() {
  * @return The url to display on completion.
  */
 function command_payment_delete() {
-    global $esc_post;
+    $pmtid = isset($_POST['pmtid']) ? (int)$_POST['pmtid'] : 0;
     // Verify permissions
     if (!user_access('payment_delete')) {
         error_register('Permission denied: payment_delete');
-        return crm_url('payment&pmtid=' . $esc_post['pmtid']);
+        return crm_url('payment&pmtid=' . $pmtid);
     }
-    payment_delete($_POST['pmtid']);
+    payment_delete($pmtid);
     return crm_url('payments');
 }
 
@@ -1301,39 +1288,60 @@ function command_payment_delete() {
  * @return The url to display on completion.
  */
 function command_payment_filter () {
+    $filters = array(
+        'all' => array('all'=>'yes')
+        , 'orphaned' => array('credit_cid'=>'0', 'debit_cid'=>'0')
+    );
+    $option = (isset($_GET['filter']) && array_key_exists($_GET['filter'], $filters)) ? $_GET['filter'] : 'all';
     // Set filter in session
-    $_SESSION['payment_filter_option'] = $_GET['filter'];
-    // Set filter
-    if ($_GET['filter'] == 'all') {
-        $_SESSION['payment_filter'] = array('all'=>'yes');
-    }
-    if ($_GET['filter'] == 'orphaned') {
-        $_SESSION['payment_filter'] = array('credit_cid'=>'0', 'debit_cid'=>'0');
-    }
+    $_SESSION['payment_filter_option'] = $option;
+    $_SESSION['payment_filter'] = $filters[$option];
     // Construct query string
     $params = array();
     foreach ($_GET as $k=>$v) {
-        if ($k == 'command' || $k == 'filter' || $k == 'q') {
+        if ($k == 'command' || $k == 'filter' || $k == 'q' || $k == 'csrf_token' || !is_string($v)) {
             continue;
         }
         $params[] = urlencode($k) . '=' . urlencode($v);
     }
+    $query = '';
     if (!empty($params)) {
         $query = '&' . implode('&', $params);
     }
     return crm_url('payments') . $query;
 }
 
+/**
+ * @param $cid A contact id.
+ * @return The date, amount and age in months of the contact's most recent
+ *   payment, or null if they have made none.
+ */
 function get_last_payment($cid) {
-    global $db_connect;
-    $sql = "
+    $rows = crm_db_select("
         SELECT `date`, `value`/100 AS amount, TIMESTAMPDIFF(MONTH, `date`, now()) AS months
         FROM payment
-        WHERE `credit` = $cid AND `value` > 0
+        WHERE `credit`=? AND `value` > 0
         ORDER BY `date` DESC LIMIT 1
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    $db_row = mysqli_fetch_assoc($res);
-    return $db_row;
+    ", array((string)$cid));
+    return empty($rows) ? null : $rows[0];
+}
+
+// Autocomplete functions //////////////////////////////////////////////////////
+
+/**
+ * Return a list of contacts matching a text fragment, for payment forms.
+ * @param $fragment
+ */
+function payment_contact_autocomplete ($fragment) {
+    $data = array();
+    if (!user_access('payment_edit') || strlen(trim((string)$fragment)) < 2) {
+        return $data;
+    }
+    foreach (crm_get_data('contact', array('filter'=>array('nameLike'=>$fragment))) as $contact) {
+        $data[] = array(
+            'value' => $contact['cid']
+            , 'label' => contact_plain_name($contact)
+        );
+    }
+    return $data;
 }

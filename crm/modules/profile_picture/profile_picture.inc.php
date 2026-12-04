@@ -26,7 +26,7 @@
  * this number.
  */
 function profile_picture_revision () {
-    return 2;
+    return 3;
 }
 
 // Installation functions //////////////////////////////////////////////////////
@@ -59,6 +59,13 @@ function profile_picture_install ($old_revision = 0) {
             }
         }
     }
+    if ($old_revision < 3) {
+        $sql = "
+            ALTER TABLE `profile_picture` ENGINE=InnoDB, CONVERT TO CHARACTER SET utf8mb4;
+        ";
+        $res = mysqli_query($db_connect, $sql);
+        if (!$res) crm_error(mysqli_error($db_connect));
+    }
 }
 
 // Pages ///////////////////////////////////////////////////////////////////////
@@ -76,15 +83,18 @@ function profile_picture_page_list () {
  * @param &$page_data Reference to data about the page being rendered.
  * @param $page_name The name of the page being rendered.
  */
-function profile_picture_page (&$page_data, $page_name) {
+function profile_picture_page (&$page_data, $page_name, $options = array()) {
     switch ($page_name) {
         case 'contact':
             // Capture contact id
-            $cid = $_GET['cid'];
+            $cid = isset($options['cid']) ? $options['cid'] : '';
             if (empty($cid)) {
                 return;
             }
             $contact_data = crm_get_data('contact', array('cid'=>$cid));
+            if (empty($contact_data)) {
+                return;
+            }
             $contact = $contact_data[0];
             // Add view tab
             $view_content = '';
@@ -145,148 +155,126 @@ function profile_picture_upload_form ($cid) {
 }
 
 /**
- * Handle profile picture upload request.
+ * Handle profile picture upload request. The image is checked by reading it,
+ * not by its name or the browser's description, and stored as
+ * files/profile_picture/<cid>-<hash>.<ext> so no two contacts share a file.
  * @return The url to display on completion.
  */
 function command_profile_picture_upload () {
-    global $db_connect;
-    $cid = $_POST['cid'];
-    if (!array_key_exists('profile-picture-file', $_FILES)) {
+    $cid = isset($_POST['cid']) ? (int)$_POST['cid'] : 0;
+    $back = crm_url('contact&cid=' . $cid);
+    // Same rule as the upload form: your own picture, or contact_edit
+    if (!user_id() || ($cid != user_id() && !user_access('contact_edit'))) {
+        error_register('Permission denied: contact_edit');
+        return $back;
+    }
+    if (empty($cid) || !array_key_exists('profile-picture-file', $_FILES) || !is_uploaded_file($_FILES['profile-picture-file']['tmp_name'])) {
         error_register('No profile picture uploaded');
-        return crm_url('contact&cid=' . $_POST['cid']);
+        return $back;
     }
-    //qualify file as an image that is less than 20mb
-    $allowedExts = array("gif", "jpeg", "jpg", "png");
-    $temp = explode(".", $_FILES['profile-picture-file']['name']);
-    $extension = end($temp);
-    if ((($_FILES['profile-picture-file']['type'] == "image/gif")
-    || ($_FILES['profile-picture-file']['type'] == "image/jpeg")
-    || ($_FILES['profile-picture-file']['type'] == "image/jpg")
-    || ($_FILES['profile-picture-file']['type'] == "image/pjpeg")
-    || ($_FILES['profile-picture-file']['type'] == "image/x-png")
-    || ($_FILES['profile-picture-file']['type'] == "image/png"))
-    && ($_FILES['profile-picture-file']['size'] < 1000*1024)
-    && in_array($extension, $allowedExts)) {
-        if ($_FILES['profile-picture-file']["error"] > 0) {
-            error_register("Error: " . $_FILES['profile-picture-file']['error']);
-            return crm_url('contact&cid=' . $_POST['cid']);
-        } else {
-            //------- Resize the image -------
-            if (!(extension_loaded('gd') && function_exists('gd_info'))) {
-                error_register("It looks like GD, an image manipulation library,
-                               is not configured for your PHP installation. Therefore,
-                               Image Resizing is disabled.");
-            } else {
-                define('THUMBNAIL_IMAGE_MAX_WIDTH', 120);
-                define('THUMBNAIL_IMAGE_MAX_HEIGHT', 120);
-                $source_image_path = $_FILES['profile-picture-file']['tmp_name'];
-                list($source_image_width, $source_image_height, $source_image_type) = getimagesize($source_image_path);
-                switch ($source_image_type) {
-                    case IMAGETYPE_GIF:
-                        $source_gd_image = imagecreatefromgif($source_image_path);
-                        break;
-                    case IMAGETYPE_JPEG:
-                        $source_gd_image = imagecreatefromjpeg($source_image_path);
-                        break;
-                    case IMAGETYPE_PNG:
-                        $source_gd_image = imagecreatefrompng($source_image_path);
-                        break;
-                }
-                if ($source_gd_image === false) {
-                    return false;
-                }
-                $source_aspect_ratio = $source_image_width / $source_image_height;
-                $thumbnail_aspect_ratio = THUMBNAIL_IMAGE_MAX_WIDTH / THUMBNAIL_IMAGE_MAX_HEIGHT;
-                if ($source_image_width <= THUMBNAIL_IMAGE_MAX_WIDTH && $source_image_height <= THUMBNAIL_IMAGE_MAX_HEIGHT) {
-                    $thumbnail_image_width = $source_image_width;
-                    $thumbnail_image_height = $source_image_height;
-                } elseif ($thumbnail_aspect_ratio > $source_aspect_ratio) {
-                    $thumbnail_image_width = (int) (THUMBNAIL_IMAGE_MAX_HEIGHT * $source_aspect_ratio);
-                    $thumbnail_image_height = THUMBNAIL_IMAGE_MAX_HEIGHT;
-                } else {
-                    $thumbnail_image_width = THUMBNAIL_IMAGE_MAX_WIDTH;
-                    $thumbnail_image_height = (int) (THUMBNAIL_IMAGE_MAX_WIDTH / $source_aspect_ratio);
-                }
-                $thumbnail_gd_image = imagecreatetruecolor($thumbnail_image_width, $thumbnail_image_height);
-                imagecopyresampled($thumbnail_gd_image, $source_gd_image, 0, 0, 0, 0, $thumbnail_image_width, $thumbnail_image_height, $source_image_width, $source_image_height);
-                imagejpeg($thumbnail_gd_image, $_FILES['profile-picture-file']['tmp_name'], 90);
-                imagedestroy($source_gd_image);
-                imagedestroy($thumbnail_gd_image);
-            }
-            // ------- End Image Resizing -------
-            //generate md5 hash from the contents of the uploaded resized image file
-            $hash = hash_file('md5', $_FILES['profile-picture-file']['tmp_name']);
-            //generate filepath to save file
-            $destFileName = $hash . '.' . $extension;
-            $destFilePath = "files/profile_picture/" . $destFileName;
-            // ------- update SQL server and files -------
-            if (!profile_picture_delete($cid)){
-                return crm_url('contact&cid=' . $_POST['cid']);
-            }
-            $esc_cid = mysqli_real_escape_string($db_connect, $cid);
-            // Associate this CID with uploaded file by storing a cid=>filepath row in the profile_picture table
-            $sql = "
-                INSERT INTO `profile_picture`
-                (`cid`, `filename`)
-                VALUES
-                ('$esc_cid', '$destFileName')
-            ";
-            $res = mysqli_query($db_connect, $sql);
-            if (!$res) crm_error(mysqli_error($db_connect));
-            //save the file. Literally just moving from /tmp/ to the right directory
-            if(!move_uploaded_file($_FILES['profile-picture-file']['tmp_name'], $destFilePath)){
-                error_register('Error Saving Image to Server');
-                error_register('Tried moving: ' .  $_FILES['profile-picture-file']['tmp_name'] . 'to: ' . $destFilePath);
-            } else {
-              message_register("Successfully uploaded new user profile picture");
-            }
+    $file = $_FILES['profile-picture-file'];
+    $invalid = 'Invalid file. Did you upload an image (gif, jpeg, jpg, png) smaller than 1MB?';
+    if (!empty($file['error']) || $file['size'] >= 1000 * 1024) {
+        error_register($invalid);
+        return $back;
+    }
+    // Check the file really is an image of an allowed type
+    $types = array(IMAGETYPE_GIF => 'gif', IMAGETYPE_JPEG => 'jpg', IMAGETYPE_PNG => 'png');
+    $info = @getimagesize($file['tmp_name']);
+    if ($info === false || !isset($types[$info[2]]) || $info[0] < 1 || $info[1] < 1) {
+        error_register($invalid);
+        return $back;
+    }
+    list($source_image_width, $source_image_height, $source_image_type) = $info;
+    $extension = $types[$source_image_type];
+    // Resize to a thumbnail of at most 120x120, saved as a JPEG
+    if (extension_loaded('gd') && function_exists('gd_info')) {
+        switch ($source_image_type) {
+            case IMAGETYPE_GIF:
+                $source_gd_image = @imagecreatefromgif($file['tmp_name']);
+                break;
+            case IMAGETYPE_JPEG:
+                $source_gd_image = @imagecreatefromjpeg($file['tmp_name']);
+                break;
+            default:
+                $source_gd_image = @imagecreatefrompng($file['tmp_name']);
+                break;
         }
+        if (empty($source_gd_image)) {
+            error_register($invalid);
+            return $back;
+        }
+        $max = 120;
+        $scale = min(1, $max / $source_image_width, $max / $source_image_height);
+        $thumbnail_image_width = max(1, (int)round($source_image_width * $scale));
+        $thumbnail_image_height = max(1, (int)round($source_image_height * $scale));
+        $thumbnail_gd_image = imagecreatetruecolor($thumbnail_image_width, $thumbnail_image_height);
+        imagecopyresampled($thumbnail_gd_image, $source_gd_image, 0, 0, 0, 0, $thumbnail_image_width, $thumbnail_image_height, $source_image_width, $source_image_height);
+        imagejpeg($thumbnail_gd_image, $file['tmp_name'], 90);
+        imagedestroy($source_gd_image);
+        imagedestroy($thumbnail_gd_image);
+        $extension = 'jpg';
     } else {
-        error_register('Invalid file. Did you upload an image (gif, jpeg, jpg, png) that is less than 20mb and no bigger than 1000x1024?');
-        error_register('File Type is: ' . $_FILES['profile-picture-file']['type']);
-        error_register('File Size is: ' . $_FILES['profile-picture-file']['size'] / 1024 . "kB");
+        error_register('GD, the image library, is not installed, so the picture was saved without resizing.');
     }
-    return crm_url('contact&cid=' . $_POST['cid']);
+    $destFileName = $cid . '-' . hash_file('md5', $file['tmp_name']) . '.' . $extension;
+    $destFilePath = 'files/profile_picture/' . $destFileName;
+    // Save the file first, so the database never points at a missing file
+    if (!move_uploaded_file($file['tmp_name'], $destFilePath)) {
+        error_register('Error saving the image on the server. Please check the files/profile_picture folder can be written to.');
+        return $back;
+    }
+    // Replace any previous picture
+    $old = crm_db_select("SELECT `filename` FROM `profile_picture` WHERE `cid`=?", array($cid));
+    if (!empty($old) && $old[0]['filename'] === $destFileName) {
+        message_register('Successfully uploaded new user profile picture');
+        return $back;
+    }
+    profile_picture_delete($cid);
+    crm_db_execute("
+        INSERT INTO `profile_picture`
+        (`cid`, `filename`)
+        VALUES
+        (?, ?)
+    ", array($cid, $destFileName));
+    message_register('Successfully uploaded new user profile picture');
+    return $back;
 }
 
 // DB to Object mapping ////////////////////////////////////////////////////////
 
 /**
- * Delete a profile picture.
+ * Implementation of hook_contact_api(): remove a contact's picture when the
+ * contact is deleted.
+ * @param $contact The contact data structure.
+ * @param $op The operation being performed.
+ * @return The contact structure.
+ */
+function profile_picture_contact_api ($contact, $op) {
+    if ($op == 'delete' && !empty($contact['cid'])) {
+        profile_picture_delete($contact['cid']);
+    }
+    return $contact;
+}
+
+/**
+ * Delete a contact's profile picture: the file and its database row. A file
+ * that is already missing is not an error.
  * @param $cid the cid of the profile picture to delete
- * @return bool true if succeded, false if failed.
+ * @return bool true if succeded, false if the file could not be removed.
  */
 function profile_picture_delete ($cid) {
-    global $db_connect;
-    //Remove existing profile picture associated with this CID (both the file, and the row in the database)
-    //Attempt to fetch a picture filename in the database associated with this cid.
-    $esc_cid = mysqli_real_escape_string($db_connect, $cid);
-    $sql = "
-        SELECT `cid`, `filename`
-        FROM `profile_picture`
-        WHERE 1 AND `cid` = '$esc_cid'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    $row = mysqli_fetch_assoc($res);
-    if (!empty($row)) {
-            $oldProfilePictureFilePath = "files/profile_picture/" . $row['filename'];
-            //First, delete the profile picture file associated with this cid.
-            if (!unlink($oldProfilePictureFilePath)){
-                error_register('Not able to remove profile picture file: ' . $oldProfilePictureFilePath . ". Please check file permissions.");
-                return false;
-            }
-            //Next, Attempt to delete the existing profile picture filename association with this cid.
-            $sql = "
-                DELETE FROM `profile_picture`
-                WHERE `cid`='$esc_cid'
-            ";
-            $res = mysqli_query($db_connect, $sql);
-            if (!$res) crm_error(mysqli_error($db_connect));
-            if (mysqli_affected_rows($db_connect) > 0) {
-            message_register('Existing profile picture removed');
-        }
+    $rows = crm_db_select("SELECT `filename` FROM `profile_picture` WHERE `cid`=?", array($cid));
+    if (empty($rows)) {
+        return true;
     }
+    $path = 'files/profile_picture/' . basename($rows[0]['filename']);
+    if (file_exists($path) && !unlink($path)) {
+        error_register('Not able to remove the old profile picture file. Please check file permissions.');
+        return false;
+    }
+    crm_db_execute("DELETE FROM `profile_picture` WHERE `cid`=?", array($cid));
+    message_register('Existing profile picture removed');
     return true;
 }
 
@@ -302,20 +290,20 @@ function theme_profile_picture ($contact) {
     if (!is_array($contact)) {
         $contact = crm_get_one('contact', array('cid'=>$contact));
     }
-    $cid = $contact['cid'];
+    if (empty($contact)) {
+        return '';
+    }
     //Attempt to fetch a picture filename in the database associated with this cid.
-    $sql = "
+    $rows = crm_db_select("
         SELECT `cid`, `filename`
         FROM `profile_picture`
-        WHERE 1 AND `cid` = '$cid'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    $row = mysqli_fetch_assoc($res);
+        WHERE `cid`=?
+    ", array($contact['cid']));
+    $row = empty($rows) ? null : $rows[0];
     if (!empty($row)) {
         // If a row exists in the database that associates this user's CID with a filename, return the HTML that
         // shows that user's profile picture.
-        $html = '<div class="userimage"><img src = "'. "files/profile_picture/" . $row['filename'] .'"></div>';
+        $html = '<div class="userimage"><img src="' . crm_escape("files/profile_picture/" . $row['filename']) . '"></div>';
     } else {
         //else, grab a gravatar associated with this email (if there is one).
         $email = $contact['email'];

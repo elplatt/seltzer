@@ -28,7 +28,7 @@
  * this number.
  */
 function mentor_revision () {
-    return 2;
+    return 3;
 }
 
 /**
@@ -121,91 +121,69 @@ function mentor_install($old_revision = 0) {
             }
         }
     }
+    if ($old_revision < 3) {
+        $sql = "
+            ALTER TABLE `mentor` ENGINE=InnoDB, CONVERT TO CHARACTER SET utf8mb4;
+        ";
+        $res = mysqli_query($db_connect, $sql);
+        if (!$res) crm_error(mysqli_error($db_connect));
+    }
+}
+
+// Access checks ///////////////////////////////////////////////////////////////
+
+/**
+ * Admins (mentor_delete) may change any member's mentors; a member
+ * with mentor_edit may change only their own.
+ * @param $cid The member whose mentors are being changed.
+ * @return true if the logged in user may add mentors for $cid.
+ */
+function mentor_user_can_edit ($cid) {
+    if (!user_access('mentor_edit') || empty($cid)) {
+        return false;
+    }
+    return user_access('mentor_delete') || $cid == user_id();
 }
 
 // DB to Object mapping ////////////////////////////////////////////////////////
 
 /**
- * Return data for one or more mentor assignments.
+ * Return mentorship data for one or more contacts.
  * @param $opts An associative array of options, possible keys are:
- *   'cid' If specified, returns mentor contacts assigned to this cid,
- *   and the proteges assigned to this cid;
- * @return An array with each element representing a mentor assignment.
+ *   'cid' A cid or array of cids; returns mentorships where they are the
+ *     protege or the mentor;
+ *   'mentor_cid' Return only mentorships with this mentor.
+ * @return An array mapping cids to arrays with 'mentor_cids' and 'protege_cids'.
  */
 function mentor_data ($opts = array()) {
-    global $db_connect;
-    // Query database
     $sql = "
         SELECT `cid`, `mentor_cid`
         FROM `mentor`
         WHERE 1
     ";
+    $params = array();
     if (!empty($opts['cid'])) {
-        if (is_array($opts['cid'])) {
-            $terms = array();
-            foreach ($opts['cid'] as $cid) {
-                $esc_cid = mysqli_real_escape_string($db_connect, $cid);
-                $terms[] = "'$cid'";
-            }
-            $sql .= "
-                AND `cid` IN (" . implode(', ', $terms) . ")
-            ";
-            $sql .= "
-                OR `mentor_cid` IN (" . implode(', ', $terms) . ")
-            ";
-        } else {
-            $esc_cid = mysqli_real_escape_string($db_connect, $opts['cid']);
-            $sql .= "
-                AND `cid`='$esc_cid'
-            ";
-            $sql .= "
-                OR `mentor_cid`='$esc_cid'
-            ";
-        }
+        $cids = is_array($opts['cid']) ? array_values($opts['cid']) : array($opts['cid']);
+        $marks = implode(', ', array_fill(0, count($cids), '?'));
+        $sql .= " AND (`cid` IN ($marks) OR `mentor_cid` IN ($marks)) ";
+        $params = array_merge($params, $cids, $cids);
     }
     if (!empty($opts['mentor_cid'])) {
-        $esc_cid = mysqli_real_escape_string($db_connect, $opts['mentor_cid']);
-        $sql .= "
-            AND `mentor_cid`='$esc_cid'
-        ";
+        $sql .= " AND `mentor_cid`=? ";
+        $params[] = $opts['mentor_cid'];
     }
-    //TODO: specify an order? (ORDER BY... ASC)
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    // Store data in mentorships array
-    $mentorships = array();
-    $row = mysqli_fetch_assoc($res);
-    while (!empty($row)) {
-        $mentorship = array(
-            'cid' => $row['cid'],
-            'mentor_cid' => $row['mentor_cid']
-        );
-        $mentorships[] = $mentorship;
-        $row = mysqli_fetch_assoc($res);
-    }
-    // At this point, the mentorships might not be in unique rows.
-    // in other words, there might be multiple entries with the same cid
-    // we should match up multiple mentors/proteges that are related to
-    // the same cid
+    $sql .= " ORDER BY `cid`, `mentor_cid` ASC ";
+    // Group the rows by cid: each contact's mentors and proteges
     $mentor_data = array();
-    foreach ($mentorships as $mentorship){
-        if (empty($mentor_data[$mentorship['cid']])){
-            //this is a new cid. Create an array.
-            $mentor_data[$mentorship['cid']] = array('mentor_cids' => array(), 'protege_cids' => array());
+    foreach (crm_db_select($sql, $params) as $mentorship) {
+        foreach (array($mentorship['cid'], $mentorship['mentor_cid']) as $cid) {
+            if (empty($mentor_data[$cid])) {
+                $mentor_data[$cid] = array('mentor_cids' => array(), 'protege_cids' => array());
+            }
         }
-        //populate array with mentor_cid (it should be created by now if it previously
-        // didn't exist.)
         $mentor_data[$mentorship['cid']]['mentor_cids'][] = $mentorship['mentor_cid'];
-        //now do the opposite. that is to say, assign the protege to the mentor_cid
-        //of course, this involves creating the mentor_cid if it doesn't exist yet
-        if (empty($mentor_data[$mentorship['mentor_cid']])){
-            //this is a new cid. Create an array.
-            $mentor_data[$mentorship['mentor_cid']] = array('mentor_cids' => array(), 'protege_cids' => array());
-        }
-        //populate the mentor's array with protege cid.
         $mentor_data[$mentorship['mentor_cid']]['protege_cids'][] = $mentorship['cid'];
     }
-    // Return data
     return $mentor_data;
 }
 
@@ -216,22 +194,23 @@ function mentor_data ($opts = array()) {
  * @param $opts An associative array of options.
  * @return An array of modified structures.
  */
-function mentor_data_alter ($type, $data = array(), $opts = array()){
-    switch($type){
+function mentor_data_alter ($type, $data = array(), $opts = array()) {
+    switch ($type) {
         case 'member':
-            //Get cids of all members passed into $data
+            // Get cids of all members passed into $data
             $cids = array();
-            foreach ($data as $member){
+            foreach ($data as $member) {
                 $cids[] = $member['cid'];
             }
-            // Add the cids to the options
-            $mentor_opts = $opts;
-            $mentor_opts['cid'] = $cids;
-            // Get an array of member structures for each cid
-            $mentor_data = crm_get_data('mentor', $mentor_opts);
+            if (empty($cids)) {
+                break;
+            }
             // Add mentorship data to member array
-            foreach ($data as $i=> $member) {
-                $data[$i]['mentorships'] = $mentor_data[$member['cid']];
+            $mentor_data = mentor_data(array('cid' => $cids));
+            foreach ($data as $i => $member) {
+                $data[$i]['mentorships'] = isset($mentor_data[$member['cid']])
+                    ? $mentor_data[$member['cid']]
+                    : array('mentor_cids' => array(), 'protege_cids' => array());
             }
             break;
     }
@@ -239,45 +218,45 @@ function mentor_data_alter ($type, $data = array(), $opts = array()){
 }
 
 /**
- * Save a mentor structure. If $mentor has a 'cid' element, an existing mentor will
- * be updated, otherwise a new mentor will be created.
- * @param $mentor The mentor structure
- * @return The mentor structure with as it now exists in the database.
+ * Save a mentorship. Both contacts must be members, and different.
+ * @param $mentor An array with 'cid' (the protege) and 'mentor_cid'.
+ * @return true if the mentorship exists after saving.
  */
 function mentor_save ($mentor) {
-    global $db_connect;
-    // Escape values
-    $esc_cid = mysqli_real_escape_string($db_connect, $mentor['cid']);
-    $esc_mentor_cid = mysqli_real_escape_string($db_connect, $mentor['mentor_cid']);
-    // Insert new mentor
-    $sql = "
-        INSERT INTO `mentor`
+    $cid = isset($mentor['cid']) ? trim((string)$mentor['cid']) : '';
+    $mentor_cid = isset($mentor['mentor_cid']) ? trim((string)$mentor['mentor_cid']) : '';
+    if (!ctype_digit($cid) || !ctype_digit($mentor_cid) || $cid == $mentor_cid) {
+        error_register('Mentor not saved: choose a different member as mentor');
+        return false;
+    }
+    if (function_exists('member_data') && count(member_data(array('cid' => array($cid, $mentor_cid)))) < 2) {
+        error_register('Mentor not saved: mentors and proteges must be members');
+        return false;
+    }
+    $added = crm_db_execute("
+        INSERT IGNORE INTO `mentor`
         (`cid`, `mentor_cid`)
         VALUES
-        ('$esc_cid', '$esc_mentor_cid')
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    message_register('Mentor added');
-    return crm_get_one('mentor', array('cid'=>$esc_cid, 'mentor_cid' => $esc_mentor_cid));
+        (?, ?)
+    ", array($cid, $mentor_cid));
+    message_register($added > 0 ? 'Mentor added' : 'Mentor already assigned');
+    return true;
 }
 
 /**
- * Delete a mentor.
- * @param $mentor The mentor data structure to delete, must have a 'cid' & 'mentor_cid' element.
+ * Delete a mentorship.
+ * @param $mentor An array with 'cid' (the protege) and 'mentor_cid'.
  */
 function mentor_delete ($mentor) {
-    global $db_connect;
-    $esc_cid = mysqli_real_escape_string($db_connect, $mentor['cid']);
-    $esc_mentor_cid = mysqli_real_escape_string($db_connect, $mentor['mentor_cid']);
-    $sql = "
+    if (empty($mentor['cid']) || empty($mentor['mentor_cid'])) {
+        return;
+    }
+    $deleted = crm_db_execute("
         DELETE FROM `mentor`
-        WHERE `cid`='$esc_cid'
-        AND `mentor_cid`='$esc_mentor_cid'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    if (mysqli_affected_rows($db_connect) > 0) {
+        WHERE `cid`=?
+        AND `mentor_cid`=?
+    ", array($mentor['cid'], $mentor['mentor_cid']));
+    if ($deleted > 0) {
         message_register('Mentor deleted.');
     }
 }
@@ -285,104 +264,52 @@ function mentor_delete ($mentor) {
 // Table data structures ///////////////////////////////////////////////////////
 
 /**
- * Return a table structure for a table of mentor assignments.
- * @param $opts The options to pass to mentor_data().
+ * Return a table structure for a member's mentors and proteges.
+ * @param $opts Options; 'cid' is the member.
  * @return The table structure.
  */
-function mentor_table ($opts) {
-    // Determine settings
-    $export = false;
-    foreach ($opts as $option => $value) {
-        switch ($option) {
-            case 'export':
-                $export = $value;
-                break;
-        }
+function mentor_table ($opts = array()) {
+    $table = array(
+        'id' => ''
+        , 'class' => ''
+        , 'rows' => array()
+        , 'columns' => array()
+    );
+    $cid = isset($opts['cid']) ? $opts['cid'] : '';
+    if (empty($cid) || !(user_access('mentor_view') || $cid == user_id())) {
+        return $table;
     }
-    // Get the current contact's data
-    $contacts = crm_get_data('contact', $opts);
-    // Dont display anything if no mentorships exist.
-    if (empty($contacts[0]['member']['mentorships'])) {
+    $export = !empty($opts['export']);
+    $mentor_data = mentor_data(array('cid' => $cid));
+    if (empty($mentor_data[$cid])) {
         return array();
     }
-    // Initialize table
-    $table = array(
-        "id" => ''
-        , "class" => ''
-        , "rows" => array()
-        , "columns" => array()
-    );
-    // Add columns
-    if (user_access('mentor_view') || $opts['cid'] == user_id()) {
-        $table['columns'][] = array("title"=>'Mentor Name', 'class'=>'', 'id'=>'');
-        $table['columns'][] = array("title"=>'Protege Name', 'class'=>'', 'id'=>'');
+    $mentorships = $mentor_data[$cid];
+    // Columns
+    $show_ops = !$export && user_access('mentor_delete');
+    $table['columns'][] = array('title' => 'Mentor Name', 'class' => '', 'id' => '');
+    $table['columns'][] = array('title' => 'Protege Name', 'class' => '', 'id' => '');
+    if ($show_ops) {
+        $table['columns'][] = array('title' => 'Ops', 'class' => '');
     }
-    // Add ops column
-    if (!$export && (user_access('mentor_edit') || user_access('mentor_delete'))) {
-        $table['columns'][] = array('title'=>'Ops','class'=>'');
+    // One row per mentorship: this contact's mentors, then their proteges
+    $pairs = array();
+    foreach ($mentorships['mentor_cids'] as $mentor_cid) {
+        $pairs[] = array($mentor_cid, $cid);
     }
-    // Add rows
-    foreach ($contacts as $contact) {
-        //get the mentor info
-        $mentors_cids = $contact['member']['mentorships']['mentor_cids'];
-        $get_mentor_opts = array(
-            'cid' => $mentors_cids
-        );
-        //Print out the mentors only if there actually are some mentor cids.
-        if (!empty($mentors_cids)) {
-            $mentors = crm_get_data('contact',$get_mentor_opts);
-            foreach ($mentors as $mentor) {
-                // Add mentor data
-                $row = array();
-                if (user_access('mentor_view') || $opts['cid'] == user_id()) {
-                    // Add the mentor's name
-                    $row[] = theme('contact_name', $mentor, true);
-                    // Add the contact's name
-                    $row[] = theme('contact_name', $contact, true);
-                }
-                if (!$export && (user_access('mentor_edit') || user_access('mentor_delete'))) {
-                    // Construct ops array
-                    $ops = array();
-                    // Add delete op
-                    if (user_access('mentor_delete')) {
-                        $ops[] = '<a href=' . crm_url('delete&type=mentor&id=' . $contact['cid'] . '&mentorcid=' . $mentor['cid']) . '>delete</a>';
-                    }
-                    // Add ops row
-                    $row[] = join(' ', $ops);
-                }
-                $table['rows'][] = $row;
-            }
+    foreach ($mentorships['protege_cids'] as $protege_cid) {
+        $pairs[] = array($cid, $protege_cid);
+    }
+    foreach ($pairs as $pair) {
+        list($mentor_cid, $protege_cid) = $pair;
+        $row = array();
+        $row[] = theme('contact_name', $mentor_cid, true);
+        $row[] = theme('contact_name', $protege_cid, true);
+        if ($show_ops) {
+            $id = (int)$protege_cid . '-' . (int)$mentor_cid;
+            $row[] = '<a href="' . crm_escape(crm_url('delete&type=mentor&id=' . $id)) . '">delete</a>';
         }
-        //get the protege info
-        $protege_cids = $contact['member']['mentorships']['protege_cids'];
-        $get_protege_opts = array(
-            'cid' => $protege_cids
-        );
-        //Print out the proteges only if there actually are some protege cids.
-        if (!empty($protege_cids)) {
-            $proteges = crm_get_data('contact',$get_protege_opts);
-            foreach ($proteges as $protege) {
-                //Add Protege Data
-                $row = array();
-                if (user_access('mentor_view') || $opts['cid'] == user_id()) {
-                    // Add the mentor's name (actually the contact)
-                    $row[] = theme('contact_name', $contact, true);
-                    // Add the protege's name
-                    $row[] = theme('contact_name', $protege, true);
-                }
-                if (!$export && (user_access('mentor_edit') || user_access('mentor_delete'))) {
-                    // Construct ops array
-                    $ops = array();
-                    // Add delete op
-                    if (user_access('mentor_delete')) {
-                        $ops[] = '<a href=' . crm_url('delete&type=mentor&id=' . $protege['cid'] . '&mentorcid=' . $contact['cid']) . '>delete</a>';
-                    }
-                    // Add ops row
-                    $row[] = join(' ', $ops);
-                }
-                $table['rows'][] = $row;
-            }
-        }
+        $table['rows'][] = $row;
     }
     return $table;
 }
@@ -390,18 +317,16 @@ function mentor_table ($opts) {
 // Forms ///////////////////////////////////////////////////////////////////////
 
 /**
- * Return the form structure for the add mentor assignment form.
- * @param The cid of the contact to add a mentor assignment form.
+ * Return the form structure for adding a mentor to a member.
+ * @param $cid The cid of the member (the protege).
  * @return The form structure.
  */
 function mentor_add_form ($cid) {
-    // Ensure user is allowed to edit mentors
-    if (!user_access('mentor_edit')) {
+    if (!mentor_user_can_edit($cid)) {
         error_register('User does not have permission: mentor_edit');
         return null;
     }
-    // Create form structure
-    $form = array(
+    return array(
         'type' => 'form'
         , 'method' => 'post'
         , 'command' => 'mentor_add'
@@ -417,7 +342,7 @@ function mentor_add_form ($cid) {
                         'type' => 'text'
                         , 'label' => 'Mentor Name'
                         , 'name' => 'mentor_cid'
-                        , 'autocomplete' => 'contact_name'
+                        , 'autocomplete' => 'member_name'
                         , 'class' => 'focus'
                     )
                     , array(
@@ -428,30 +353,29 @@ function mentor_add_form ($cid) {
             )
         )
     );
-    return $form;
 }
 
 /**
- * Return the delete mentor assigment form structure.
- * @param $cid The cid of the protege to delete the mentor from.
+ * Return the delete mentor form structure.
+ * @param $id The mentorship, as "protege cid-mentor cid".
  * @return The form structure.
  */
-function mentor_delete_form ($cid) {
-    // Ensure user is allowed to delete mentors
+function mentor_delete_form ($id) {
     if (!user_access('mentor_delete')) {
         error_register('User does not have permission: mentor_delete');
         return null;
     }
-    // Get corresponding contact data
-    $data = crm_get_data ('contact', $opts = array('cid' => $cid));
-    $contact = $data[0];
-    // Get list of current mentor cids.
-    $mentor_cid = $contact['member']['mentorships']['mentor_cids'][0];
-    // Construct mentor name (from member/protege)
-    $mentor_contact = crm_get_one('contact', $opts = array('cid' => $mentor_cid));
-    $mentor_name = theme('contact_name', $mentor_contact);
-    // Create form structure
-    $form = array(
+    $parts = explode('-', (string)$id);
+    if (count($parts) != 2 || !ctype_digit($parts[0]) || !ctype_digit($parts[1])) {
+        return array();
+    }
+    list($cid, $mentor_cid) = $parts;
+    $mentor_data = mentor_data(array('cid' => $cid, 'mentor_cid' => $mentor_cid));
+    if (empty($mentor_data[$cid]) || !in_array($mentor_cid, $mentor_data[$cid]['mentor_cids'])) {
+        return array();
+    }
+    $name = theme('contact_name', $mentor_cid) . ' mentoring ' . theme('contact_name', $cid);
+    return array(
         'type' => 'form'
         , 'method' => 'post'
         , 'command' => 'mentor_delete'
@@ -466,7 +390,7 @@ function mentor_delete_form ($cid) {
                 , 'fields' => array(
                     array(
                         'type' => 'message'
-                        , 'value' => '<p>Are you sure you want to delete the member assignment "' . $mentor_name . '"? This cannot be undone.</p>'
+                        , 'value' => '<p>Are you sure you want to delete the mentor assignment "' . $name . '"? This cannot be undone.</p>'
                     )
                     , array(
                         'type' => 'submit'
@@ -476,7 +400,6 @@ function mentor_delete_form ($cid) {
             )
         )
     );
-    return $form;
 }
 
 // Request Handlers ////////////////////////////////////////////////////////////
@@ -500,15 +423,13 @@ function mentor_command ($command, &$url, &$params) {
  * @return The url to display on completion.
  */
 function command_mentor_add() {
-    global $esc_post;
-    // Verify permissions
-    if (!user_access('mentor_edit')) {
+    $cid = isset($_POST['cid']) ? (int)$_POST['cid'] : 0;
+    if (!mentor_user_can_edit($cid)) {
         error_register('Permission denied: mentor_edit');
-        return crm_url('contact&cid=' . $_POST['cid']);
+        return crm_url('contact&cid=' . $cid);
     }
-    // Save mentor
-    mentor_save($_POST);
-    return crm_url('contact&cid=' . $_POST['cid'] . '#tab-mentor');
+    mentor_save(array('cid' => $cid, 'mentor_cid' => isset($_POST['mentor_cid']) ? $_POST['mentor_cid'] : ''));
+    return crm_url('contact&cid=' . $cid . '&tab=mentor');
 }
 
 /**
@@ -516,14 +437,13 @@ function command_mentor_add() {
  * @return The url to display on completion.
  */
 function command_mentor_delete() {
-    global $esc_post;
-    // Verify permissions
+    $cid = isset($_POST['cid']) ? (int)$_POST['cid'] : 0;
     if (!user_access('mentor_delete')) {
         error_register('Permission denied: mentor_delete');
-        return crm_url('contact&cid=' . $_POST['cid']);
+        return crm_url('contact&cid=' . $cid);
     }
-    mentor_delete($_POST);
-    return crm_url('contact&cid=' . $_POST['cid']);
+    mentor_delete(array('cid' => $cid, 'mentor_cid' => isset($_POST['mentor_cid']) ? (int)$_POST['mentor_cid'] : 0));
+    return crm_url('contact&cid=' . $cid . '&tab=mentor');
 }
 
 // Pages ///////////////////////////////////////////////////////////////////////
@@ -549,17 +469,19 @@ function mentor_page (&$page_data, $page_name, $options) {
     switch ($page_name) {
         case 'contact':
             // Capture member cid
-            $cid = $options['cid'];
+            $cid = isset($options['cid']) ? $options['cid'] : '';
             if (empty($cid)) {
                 return;
             }
             // Add mentors tab
-            if (user_access('mentor_view') || $cid == user_id()) {
-                $mentorships = theme('table', crm_get_table('mentor', array('cid' => $cid)));
-                if (user_access('mentor_edit')) {
-                    $mentorships .= theme('form', crm_get_form('mentor_add', $cid));
+            if (user_subject_access($cid, 'member_member') && member_exists($cid)) {
+                if (user_access('mentor_view') || $cid == user_id()) {
+                    $mentorships = theme('table', crm_get_table('mentor', array('cid' => $cid)));
+                    if (mentor_user_can_edit($cid)) {
+                        $mentorships .= theme('form', crm_get_form('mentor_add', $cid));
+                    }
+                    page_add_content_bottom($page_data, $mentorships, 'Mentor');
                 }
-                page_add_content_bottom($page_data, $mentorships, 'Mentor');
             }
             break;
     }

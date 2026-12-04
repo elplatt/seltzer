@@ -23,12 +23,86 @@
 // Members /////////////////////////////////////////////////////////////////////
 
 /**
+ * @return The form field structures for the member details, filled from
+ *   $member when given.
+ * @param $member An array of member details, or an empty array.
+ * @param $prefix Label prefix for the fieldsets, e.g. 'Edit '.
+ */
+function member_detail_fieldsets ($member = array(), $prefix = '') {
+    $value = function ($field) use ($member) {
+        return isset($member[$field]) ? $member[$field] : '';
+    };
+    return array(
+        array(
+            'type' => 'fieldset'
+            , 'label' => $prefix . 'Member Emergency Contact Details'
+            , 'fields' => array(
+                array(
+                    'type' => 'text'
+                    , 'label' => 'Emergency Contact'
+                    , 'name' => 'emergencyName'
+                    , 'value' => $value('emergencyName')
+                )
+                , array(
+                    'type' => 'text'
+                    , 'label' => 'Emergency Phone'
+                    , 'name' => 'emergencyPhone'
+                    , 'value' => $value('emergencyPhone')
+                )
+                , array(
+                    'type' => 'text'
+                    , 'label' => 'Emergency Relation'
+                    , 'name' => 'emergencyRelation'
+                    , 'value' => $value('emergencyRelation')
+                )
+            )
+        )
+        , array(
+            'type' => 'fieldset'
+            , 'label' => $prefix . 'Member Address Details'
+            , 'fields' => array(
+                array(
+                    'type' => 'text'
+                    , 'label' => 'Address 1'
+                    , 'name' => 'address1'
+                    , 'value' => $value('address1')
+                )
+                , array(
+                    'type' => 'text'
+                    , 'label' => 'Address 2'
+                    , 'name' => 'address2'
+                    , 'value' => $value('address2')
+                )
+                , array(
+                    'type' => 'text'
+                    , 'label' => 'Address 3'
+                    , 'name' => 'address3'
+                    , 'value' => $value('address3')
+                )
+                , array(
+                    'type' => 'text'
+                    , 'label' => 'Town/City'
+                    , 'name' => 'town_city'
+                    , 'value' => $value('town_city')
+                )
+                , array(
+                    'type' => 'text'
+                    , 'label' => 'Zip/Postal Code'
+                    , 'name' => 'zipcode'
+                    , 'value' => $value('zipcode')
+                )
+            )
+        )
+    );
+}
+
+/**
  * @return The form structure for adding a member.
  */
 function member_add_form () {
     // Start with contact form
     $form = crm_get_form('contact');
-    // Generate default start date, first of current month
+    // Default start date is today
     $start = date("Y-m-d");
     // Change form command
     $form['command'] = 'member_add';
@@ -44,58 +118,9 @@ function member_add_form () {
             )
         )
     );
-    $form['fields'][] = array(
-        'type' => 'fieldset'
-        , 'label' => 'Member Emergency Contact Details'
-        , 'fields' => array(
-            array(
-                'type' => 'text'
-                , 'label' => 'Emergency Contact'
-                , 'name' => 'emergencyName'
-            )
-            , array(
-                'type' => 'text'
-                , 'label' => 'Emergency Phone'
-                , 'name' => 'emergencyPhone'
-            )
-            , array(
-                'type' => 'text'
-                , 'label' => 'Emergency Relation'
-                , 'name' => 'emergencyRelation'
-            )
-        )
-    );
-    $form['fields'][] = array(
-        'type' => 'fieldset'
-        , 'label' => 'Member Address Details'
-        , 'fields' => array(
-            array(
-                'type' => 'text'
-                , 'label' => 'Address 1'
-                , 'name' => 'address1'
-            )
-            , array(
-                'type' => 'text'
-                , 'label' => 'Address 2'
-                , 'name' => 'address2'
-            )
-            , array(
-                'type' => 'text'
-                , 'label' => 'Address 3'
-                , 'name' => 'address3'
-            )
-            , array(
-                'type' => 'text'
-                , 'label' => 'Town/City'
-                , 'name' => 'town_city'
-            )
-            , array(
-                'type' => 'text'
-                , 'label' => 'Zip/Postal Code'
-                , 'name' => 'zipcode'
-            )
-        )
-    );
+    foreach (member_detail_fieldsets() as $fieldset) {
+        $form['fields'][] = $fieldset;
+    }
     $form['fields'][] = array(
         'type' => 'fieldset'
         , 'label' => 'Membership Details'
@@ -123,11 +148,15 @@ function member_add_form () {
  * @return The form structure for editing a member.
  */
 function member_edit_form ($cid) {
-    // Create form
-    if ($cid) {
-        $member_data = crm_get_data('member', array('cid'=>$cid));
-        $member = $member_data[0]['member'];
+    // Same rule as the Edit Member Details tab
+    if ($cid != user_id() && !(user_access('contact_edit') && user_access('member_edit'))) {
+        return null;
     }
+    $member_data = crm_get_data('member', array('cid'=>$cid));
+    if (empty($cid) || empty($member_data)) {
+        return null;
+    }
+    $member = $member_data[0]['member'];
     $form = array(
         'type' => 'form'
         , 'method' => 'post'
@@ -135,69 +164,8 @@ function member_edit_form ($cid) {
         , 'hidden' => array(
             'cid' => $cid
         )
-        , 'fields' => array()
+        , 'fields' => member_detail_fieldsets($member, 'Edit ')
         , 'submit' => 'Update'
-    );
-    // Edit member data
-    $form['fields'][] = array(
-        'type' => 'fieldset'
-        , 'label' => 'Edit Member Emergency Contact Details'
-        , 'fields' => array(
-            array(
-                'type' => 'text'
-                , 'label' => 'Emergency Contact'
-                , 'name' => 'emergencyName'
-                , 'value' => $member['emergencyName']
-            )
-            , array(
-                'type' => 'text'
-                , 'label' => 'Emergency Phone'
-                , 'name' => 'emergencyPhone'
-                , 'value' => $member['emergencyPhone']
-            )
-            , array(
-                'type' => 'text'
-                , 'label' => 'Emergency Relation'
-                , 'name' => 'emergencyRelation'
-                , 'value' => $member['emergencyRelation']
-            )
-        )
-    );
-    $form['fields'][] = array(
-        'type' => 'fieldset'
-        , 'label' => 'Edit Member Address Details'
-        , 'fields' => array(
-            array(
-                'type' => 'text'
-                , 'label' => 'Address 1'
-                , 'name' => 'address1'
-                , 'value' => $member['address1']
-            )
-            , array(
-                'type' => 'text'
-                , 'label' => 'Address 2'
-                , 'name' => 'address2'
-                , 'value' => $member['address2']
-            )
-            , array(
-                'type' => 'text'
-                , 'label' => 'Address 3'
-                , 'name' => 'address3'
-                , 'value' => $member['address3']
-            )
-            , array(
-                'type' => 'text'
-                , 'label' => 'Town/City'
-                , 'name' => 'town_city'
-                , 'value' => $member['town_city']
-            )
-            , array(
-                'type' => 'text'
-                , 'label' => 'Zip/Postal Code'
-                , 'name' => 'zipcode'
-                , 'value' => $member['zipcode']
-            )
-        )
     );
     return $form;
 }
@@ -266,10 +234,10 @@ function member_plan_edit_form ($pid) {
     }
     // Get plan data
     $plans = member_plan_data(array('pid'=>$pid));
-    $plan = $plans[0];
-    if (!$plan) {
+    if (empty($pid) || empty($plans)) {
         return null;
     }
+    $plan = $plans[0];
     // Create form structure
     $form = array(
         'type' => 'form'
@@ -328,6 +296,9 @@ function member_plan_delete_form ($pid) {
     if (!user_access('member_plan_edit')) {
         return null;
     }
+    if (empty($pid) || !member_plan_data(array('pid'=>$pid))) {
+        return null;
+    }
     // Get plan description
     $description = theme('member_plan_description', $pid);
     // Create form structure
@@ -345,7 +316,7 @@ function member_plan_delete_form ($pid) {
                 , 'fields' => array(
                     array(
                         'type' => 'message'
-                        , 'value' => '<p>Are you sure you want to delete the plan "' . $description. '"? This cannot be undone.</p>'
+                        , 'value' => '<p>Are you sure you want to delete the plan "' . $description . '"? This cannot be undone.</p>'
                     )
                     , array(
                         'type' => 'submit'
@@ -370,7 +341,10 @@ function member_membership_add_form ($cid) {
     if (!user_access('member_membership_edit')) {
         return null;
     }
-    // Generate default start date, first of current month
+    if (!member_exists($cid)) {
+        return null;
+    }
+    // Default start date is today
     $start = date("Y-m-d");
     // Create form structure
     $form = array(
@@ -427,14 +401,10 @@ function member_membership_edit_form ($sid) {
     }
     // Get membership data
     $data = member_membership_data(array('sid'=>$sid));
-    $membership = $data[0];
-    if (empty($membership) || count($membership) < 1) {
-        return array();
+    if (empty($sid) || empty($data)) {
+        return null;
     }
-    // Construct contact name
-    $data = member_data(array('cid'=>$membership['cid']));
-    $contact = $data[0];
-    $name = theme_contact_name($contact['cid']);
+    $membership = $data[0];
     // Create form structure
     $form = array(
         'type' => 'form'
@@ -452,7 +422,7 @@ function member_membership_edit_form ($sid) {
                     array(
                         'type' => 'readonly'
                         , 'label' => 'Name'
-                        , 'value' => $name
+                        , 'value' => contact_plain_name($membership['cid'])
                     )
                     , array(
                         'type' => 'select'
@@ -497,10 +467,13 @@ function member_membership_delete_form ($sid) {
         return null;
     }
     // Get membership data
-    $membership = (member_membership_data(array('sid'=>$sid))[0]);
-    $contact = (contact_data(array('cid'=>$membership['cid']))[0]);
+    $data = member_membership_data(array('sid'=>$sid));
+    if (empty($sid) || empty($data)) {
+        return null;
+    }
+    $membership = $data[0];
     // Construct membership name
-    $membership_name = "user: " . theme('contact_name', $contact, true) . " $membership[start] -- $membership[end]";
+    $membership_name = "user: " . theme('contact_name', $membership['cid'], true) . ' ' . crm_escape("{$membership['start']} -- {$membership['end']}");
     // Create form structure
     $form = array(
         'type' => 'form'
@@ -548,6 +521,9 @@ function member_filter_form () {
     // Construct hidden fields to pass GET params
     $hidden = array();
     foreach ($_GET as $key => $val) {
+        if ($key == 'command' || $key == 'filter' || !is_string($val)) {
+            continue;
+        }
         $hidden[$key] = $val;
     }
     $form = array(
@@ -583,49 +559,57 @@ function member_filter_form () {
  * @return the form structure for a member import form.
  */
 function member_import_form () {
+    $fields = array(
+        array(
+            'type' => 'message'
+            , 'value' => '<p>To import members, upload a csv.  The csv should have a header row with the following fields:</p>
+            <p>Required:</p>
+            <ul>
+            <li>First Name</li>
+            <li>Last Name</li>
+            <li>Email</li>
+            <li>Phone</li>
+            <li>Username</li>
+            <li>Plan</li>
+            <li>Start Date (YYYY-MM-DD)</li>
+            </ul>
+            <p>Optional:</p>
+            <ul>
+            <li>Middle Name</li>
+            <li>Address 1</li>
+            <li>Address 2</li>
+            <li>Address 3</li>
+            <li>Town/City</li>
+            <li>Zip/Postal Code</li>
+            <li>Emergency Name</li>
+            <li>Emergency Phone</li>
+            <li>Emergency Relation</li>
+            </ul>
+            <p>Rows without a First Name, Email, Plan or Start Date are skipped. Column names are not case-sensitive and spaces are ignored, so "First Name" and "firstname" both work.</p>'
+        )
+        , array(
+            'type' => 'file'
+            , 'label' => 'CSV File'
+            , 'name' => 'member-file'
+        )
+    );
+    if (user_access('member_plan_edit')) {
+        $fields[] = array(
+            'type' => 'checkbox'
+            , 'label' => 'Create plans from file'
+            , 'name' => 'create-plan'
+        );
+    }
+    $fields[] = array(
+        'type' => 'submit'
+        , 'value' => 'Import'
+    );
     return array(
         'type' => 'form'
         , 'method' => 'post'
         , 'enctype' => 'multipart/form-data'
         , 'command' => 'member_import'
-        , 'fields' => array(
-            array(
-                'type' => 'message'
-                , 'value' => '<p>To import members, upload a csv.  The csv should have a header row with the following fields:</p>
-                <ul>
-                <li>First Name</li>
-                <li>Middle Name</li>
-                <li>Last Name</li>
-                <li>Email</li>
-                <li>Phone</li>
-                <li>Address 1</li>
-                <li>Address 2</li>
-                <li>Address 3</li>
-                <li>Town/City</li>
-                <li>Zip/Postal Code</li>
-                <li>Emergency Name</li>
-                <li>Emergency Phone</li>
-                <li>Emergency Relation</li>
-                <li>Username</li>
-                <li>Plan</li>
-                <li>Start Date</li>
-                </ul>'
-            )
-            , array(
-                'type' => 'file'
-                , 'label' => 'CSV File'
-                , 'name' => 'member-file'
-            )
-            , array(
-                'type' => 'checkbox'
-                , 'label' => 'Create plans from file'
-                , 'name' => 'create-plan'
-            )
-            , array(
-                'type' => 'submit'
-                , 'value' => 'Import'
-            )
-        )
+        , 'fields' => $fields
     );
 }
 
@@ -633,6 +617,9 @@ function member_import_form () {
  * @return the form structure for a plan import form.
  */
 function plan_import_form () {
+    if (!user_access('member_plan_edit')) {
+        return null;
+    }
     return array(
         'type' => 'form'
         , 'method' => 'post'
@@ -643,7 +630,7 @@ function plan_import_form () {
                 'type' => 'message'
                 , 'value' => '<p>To import plans, upload a csv.  The csv should have a header row with the following fields:</p>
                 <ul>
-                <li>Plan Name</li>
+                <li>Plan Name (required)</li>
                 <li>Price</li>
                 <li>Active (Set to 1/0 signalling Y/N)</li>
                 <li>Voting (Set to 1/0 signalling Y/N)</li>
@@ -666,20 +653,18 @@ function plan_import_form () {
  * @return the form structure for member renotify form.
  */
 function member_renotify_form () {
-    global $db_connect;
-    $sql = "
-        SELECT *
-        FROM `user` 
-        JOIN `contact` USING(`cid`)
-        ORDER BY firstName, LastName
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($res));
+    $rows = crm_db_select("
+        SELECT `user`.`cid`, `user`.`username`, `contact`.`firstName`, `contact`.`lastName`, `contact`.`email`
+        FROM `user`
+        INNER JOIN `contact` ON `contact`.`cid`=`user`.`cid`
+        INNER JOIN `member` ON `member`.`cid`=`user`.`cid`
+        ORDER BY `contact`.`firstName`, `contact`.`lastName`
+    ");
     $fields = array();
-    while($user_row = mysqli_fetch_assoc($res)) {
+    foreach ($rows as $user_row) {
         array_push($fields,array(
             'type' => 'checkbox'
-            , 'label' => "${user_row['firstName']} ${user_row['lastName']} (${user_row['username']}) [${user_row['email']}]"
+            , 'label' => crm_escape("{$user_row['firstName']} {$user_row['lastName']} ({$user_row['username']}) [{$user_row['email']}]")
             , 'name' => 'cid[]'
             , 'value' => $user_row['cid']
         ));

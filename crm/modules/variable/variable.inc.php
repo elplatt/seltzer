@@ -25,7 +25,7 @@
  * this number.
  */
 function variable_revision () {
-    return 2;
+    return 3;
 }
 
 /**
@@ -83,6 +83,13 @@ function variable_install($old_revision = 0) {
         variable_set('zipcode', $config_zipcode);
         variable_set('theme', $config_theme);
     }
+    if ($old_revision < 3) {
+        $sql = "
+            ALTER TABLE `variable` ENGINE=InnoDB, CONVERT TO CHARACTER SET utf8mb4;
+        ";
+        $res = mysqli_query($db_connect, $sql);
+        if (!$res) crm_error(mysqli_error($db_connect));
+    }
 }
 
 // Utility functions ///////////////////////////////////////////////////////////
@@ -94,6 +101,9 @@ function variable_install($old_revision = 0) {
  */
 function variable_set ($name, $value) {
     global $db_connect;
+    global $variable_cache;
+    // Reload on next variable_get()
+    $variable_cache = null;
     $esc_name = mysqli_real_escape_string($db_connect, $name);
     $esc_value = mysqli_real_escape_string($db_connect, $value);
     // Check if variable exists
@@ -134,20 +144,28 @@ function variable_set ($name, $value) {
  */
 function variable_get ($name, $default = null) {
     global $db_connect;
-    $esc_name = mysqli_real_escape_string($db_connect, $name);
-    $sql = "
-        SELECT `value`
-        FROM `variable`
-        WHERE `name`='$esc_name'
-    ";
-    try {
-        $res = mysqli_query($db_connect, $sql);
-    } catch (Exception $e) {
-        return $default;
+    global $variable_cache;
+    // Load every variable once per request instead of one query per call
+    if (!is_array($variable_cache)) {
+        $variable_cache = array();
+        $sql = "
+            SELECT `name`, `value`
+            FROM `variable`
+        ";
+        try {
+            $res = mysqli_query($db_connect, $sql);
+        } catch (Exception $e) {
+            // Table doesn't exist yet (before install)
+            $variable_cache = null;
+            return $default;
+        }
+        if (!$res) {
+            $variable_cache = null;
+            return $default;
+        }
+        while ($row = mysqli_fetch_assoc($res)) {
+            $variable_cache[$row['name']] = $row['value'];
+        }
     }
-    $variable = mysqli_fetch_assoc($res);
-    if ($variable) {
-        return $variable['value'];
-    }
-    return $default;
+    return array_key_exists($name, $variable_cache) ? $variable_cache[$name] : $default;
 }

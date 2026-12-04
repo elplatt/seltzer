@@ -27,7 +27,9 @@ function core_page_list () {
     $pages = array();
     $pages[] = '<front>';
     $pages[] = 'install';
-    $pages[] = 'register';
+    if (function_exists('register_member_form')) {
+        $pages[] = 'register';
+    }
     $pages[] = 'login';
     $pages[] = 'reset';
     $pages[] = 'reset-confirm';
@@ -67,7 +69,9 @@ function core_page (&$page_data, $page_name, $options) {
             page_add_content_top($page_data, theme('form', crm_get_form('module_install')));
             break;
         case 'register':
-            page_add_content_top($page_data, theme('form', crm_get_form('register_member')));
+            if (function_exists('register_member_form')) {
+                page_add_content_top($page_data, theme('form', crm_get_form('register_member')));
+            }
             break;
         case 'login':
             page_add_content_top($page_data, theme('form', crm_get_form('login')));

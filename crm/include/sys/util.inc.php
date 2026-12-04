@@ -77,6 +77,15 @@ function crm_url ($path = '', $opts = array()) {
 }
 
 /**
+ * Escape a value for output in HTML text or a quoted attribute.
+ * @param $value The value to escape.
+ * @return The escaped string.
+ */
+function crm_escape ($value) {
+    return htmlspecialchars((string)$value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+/**
  * Return a link.
  * @param $text The text of the link.
  * @param $path The path to link to.
@@ -187,6 +196,50 @@ function get_email_to () {
     global $config_email_to;
     $variable_email_to = variable_get('email_to', $config_email_to);
     return $variable_email_to;
+}
+
+/**
+ * Encode text for an email header (subject, sender name) so that non-ASCII
+ * characters arrive intact, as RFC 2047 UTF-8 encoded words.
+ * @param $text The header text.
+ * @return The text, unchanged if it is plain ASCII.
+ */
+function email_header_encode ($text) {
+    $text = str_replace(array("\r", "\n"), ' ', (string)$text);
+    if (!preg_match('/[^\x20-\x7E]/', $text)) {
+        return $text;
+    }
+    // Split on whole characters so no encoded word goes over 75 characters
+    if (!preg_match_all('/.{1,10}/us', $text, $chunks)) {
+        return '=?UTF-8?B?' . base64_encode($text) . '?=';
+    }
+    $words = array();
+    foreach ($chunks[0] as $chunk) {
+        $words[] = '=?UTF-8?B?' . base64_encode($chunk) . '?=';
+    }
+    return implode(' ', $words);
+}
+
+/**
+ * @return The headers for an HTML email in UTF-8, from the org name and the
+ *   email from address configured in config.inc.php.
+ */
+function email_headers () {
+    $email = get_email_from();
+    $name = trim(str_replace(array("\r", "\n"), ' ', (string)get_org_name()));
+    if ($name === '') {
+        $from = $email;
+    } else if (preg_match('/[^\x20-\x7E]/', $name)) {
+        $from = email_header_encode($name) . " <$email>";
+    } else if (preg_match('/[()<>\[\]:;@\\\\,."]/', $name)) {
+        $from = '"' . addcslashes($name, '"\\') . "\" <$email>";
+    } else {
+        $from = "$name <$email>";
+    }
+    return "From: $from\r\n"
+        . "MIME-Version: 1.0\r\n"
+        . "Content-Type: text/html; charset=UTF-8\r\n"
+        . "Content-Transfer-Encoding: 8bit\r\n";
 }
 
 /**

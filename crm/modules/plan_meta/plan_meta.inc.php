@@ -35,7 +35,7 @@
  * this number.
  */
 function plan_meta_revision () {
-    return 1;
+    return 2;
 }
 
 /**
@@ -102,26 +102,47 @@ function plan_meta_install($old_revision = 0) {
             }
         }
     }
+    if ($old_revision < 2) {
+        $sql = "
+            ALTER TABLE `plan_meta` ENGINE=InnoDB, CONVERT TO CHARACTER SET utf8mb4;
+        ";
+        $res = mysqli_query($db_connect, $sql);
+        if (!$res) crm_error(mysqli_error($db_connect));
+    }
 }
 
 // Utility functions ///////////////////////////////////////////////////////////
 
 /**
+ * @return An array mapping plan meta columns to form labels.
+ */
+function plan_meta_field_labels () {
+    return array(
+        'tagstr' => 'Meta-Tag'
+        , 'start' => 'Since'
+        , 'end' => 'Until'
+    );
+}
+
+/**
+ * @return The hint shown in an empty Meta-Tag box, which is never saved as a tag.
+ */
+function plan_meta_tag_hint () {
+    return '[please enter a meaningful metatag here]';
+}
+
+/**
  * Generate a descriptive string for a single Meta-Tag .
  * @param $pmid The id of the meta-tag to describe.
- * @return The description string.
+ * @return The description string (HTML-escaped).
  */
 function plan_meta_description ($pmid) {
     // Get meta data
-    $data = crm_get_data('plan_meta', array('pmid' => $pmid));
-    if (empty($data)) {
+    $plan_meta = empty($pmid) ? array() : crm_get_one('plan_meta', array('pmid' => $pmid));
+    if (empty($plan_meta) || !user_access('plan_meta_view')) {
         return '';
     }
-    $plan_meta = $data[0];
-    // Construct description
-    $description = 'Meta ';
-    $description .= $plan_meta['tagstr'];
-    return $description;
+    return crm_escape('Meta ' . $plan_meta['tagstr']);
 }
 
 // DB to Object mapping ////////////////////////////////////////////////////////
@@ -130,31 +151,27 @@ function plan_meta_description ($pmid) {
  * Return data for one or more meta-tag assignments.
  * @param $opts An associative array of options, possible metas are:
  * 'pmid' If specified, returns a single plan with the matching meta id;
- * 'pid' If specified, returns all metas assigned to the plan with specified id;
+ * 'pid' If specified, returns all metas assigned to the plan (or plans if an
+ *   array) with specified id;
  * 'filter' An array mapping filter names to filter values;
- * 'join' A list of tables to join to the meta table.
+ * 'join' A list of tables to join to the meta table; 'plan' adds each plan's data.
  * @return An array with each element representing a single meta-tag assignment.
  */
 function plan_meta_data ($opts = array()) {
-    global $db_connect;
+    // An empty list of pids matches no assignments
+    if (isset($opts['pid']) && is_array($opts['pid']) && empty($opts['pid'])) {
+        return array();
+    }
     // Determine joins
-    $join_plan = false;
-    if (array_key_exists('join', $opts)) {
-        foreach ($opts['join'] as $table) {
-            if ($table === 'plan') {
-                $join_plan = true;
-            }
-        }
-    }
-    // Create map from pids to plan names if necessary
-    // TODO: Add filters for speed
+    $join_plan = !empty($opts['join']) && is_array($opts['join']) && in_array('plan', $opts['join']);
+    // Create map from pids to plans if necessary
+    $pid_to_plan = array();
     if ($join_plan) {
-        $plans = member_plan_data();
-        $pidToplan = array();
-        foreach ($plans as $plan) {
-            $pidToPlan[$plan['pid']] = $plan;
+        foreach (member_plan_data() as $plan) {
+            $pid_to_plan[$plan['pid']] = $plan;
         }
     }
+    $params = array();
     // Query database
     $sql = "
         SELECT
@@ -167,18 +184,27 @@ function plan_meta_data ($opts = array()) {
         WHERE 1
     ";
     if (!empty($opts['pmid'])) {
-        $esc_pmid = mysqli_real_escape_string($db_connect, $opts['pmid']);
         $sql .= "
-            AND `pmid`='$esc_pmid'
+            AND `pmid`=?
         ";
+        $params[] = (string)$opts['pmid'];
     }
     if (!empty($opts['pid'])) {
-        $esc_pid = mysqli_real_escape_string($db_connect, $opts['pid']);
-        $sql .= "
-            AND `pid`='$esc_pid'
-        ";
+        if (is_array($opts['pid'])) {
+            $sql .= "
+                AND `pid` IN (" . implode(',', array_fill(0, count($opts['pid']), '?')) . ")
+            ";
+            foreach ($opts['pid'] as $pid) {
+                $params[] = (string)$pid;
+            }
+        } else {
+            $sql .= "
+                AND `pid`=?
+            ";
+            $params[] = (string)$opts['pid'];
+        }
     }
-    if (!empty($opts['filter'])) {
+    if (!empty($opts['filter']) && is_array($opts['filter'])) {
         foreach ($opts['filter'] as $name => $param) {
             switch ($name) {
                 case 'active':
@@ -198,12 +224,9 @@ function plan_meta_data ($opts = array()) {
     $sql .= "
         ORDER BY `tagstr` ASC
     ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
     // Store data
     $plan_metas = array();
-    $row = mysqli_fetch_assoc($res);
-    while (!empty($row)) {
+    foreach (crm_db_select($sql, $params) as $row) {
         $plan_meta = array(
             'pmid' => $row['pmid']
             , 'pid' => $row['pid']
@@ -211,13 +234,10 @@ function plan_meta_data ($opts = array()) {
             , 'end' => $row['end']
             , 'tagstr' => $row['tagstr']
         );
-        if ($join_plan) {
-            if (array_key_exists($row['pid'], $pidToPlan)) {
-                $plan_meta['member_plan'] = $pidToPlan[$row['pid']];
-            }
+        if ($join_plan && array_key_exists($row['pid'], $pid_to_plan)) {
+            $plan_meta['member_plan'] = $pid_to_plan[$row['pid']];
         }
         $plan_metas[] = $plan_meta;
-        $row = mysqli_fetch_assoc($res);
     }
     // Return data
     return $plan_metas;
@@ -232,17 +252,14 @@ function plan_meta_data ($opts = array()) {
  */
 function plan_meta_data_alter ($type, $data = array(), $opts = array()) {
     switch ($type) {
-        case 'plan':
+        case 'member_plan':
             // Get pids of all plans passed into $data
             $pids = array();
             foreach ($data as $plan) {
                 $pids[] = $plan['pid'];
             }
-            // Add the pids to the options
-            $plan_meta_opts = $opts;
-            $plan_meta_opts['pid'] = $pids;
             // Get an array of plan meta data structures for each pid
-            $plan_meta_data = crm_get_data('plan_meta', $plan_meta_opts);
+            $plan_meta_data = crm_get_data('plan_meta', array('pid' => $pids));
             // Create a map from pid to an array of plan meta data structures
             $pid_to_plan_metas = array();
             foreach ($plan_meta_data as $plan_meta) {
@@ -251,8 +268,7 @@ function plan_meta_data_alter ($type, $data = array(), $opts = array()) {
             // Add plan meta data structures to the plan structures
             foreach ($data as $i => $plan) {
                 if (array_key_exists($plan['pid'], $pid_to_plan_metas)) {
-                    $plan_metas = $pid_to_plan_metas[$plan['pid']];
-                    $data[$i]['plan_metas'] = $plan_metas;
+                    $data[$i]['plan_metas'] = $pid_to_plan_metas[$plan['pid']];
                 }
             }
             break;
@@ -261,60 +277,131 @@ function plan_meta_data_alter ($type, $data = array(), $opts = array()) {
 }
 
 /**
- * Save a plan meta data structure. If $plan_meta has a 'pmid' element, an existing user meta data will
- * be updated, otherwise a new user meta data will be created.
- * @param $pmid The user meta data structure
- * @return The user meta data structure with as it now exists in the database.
+ * Remove a plan's meta-tags when the plan is deleted.
+ * @param $plan The plan data structure.
+ * @param $op The operation being performed.
+ * @return The plan data structure.
  */
-function plan_meta_save ($plan_meta) {
-    global $db_connect;
-    // Escape values
-    $fields = array('pmid', 'pid', 'tagstr', 'start', 'end');
-    if (isset($plan_meta['pmid'])) {
-        // Update existing plan meta data
-        $esc_pmid = mysqli_real_escape_string($db_connect, $plan_meta['pmid']);
-        $clauses = array();
-        foreach ($fields as $k) {
-            if ($k == 'end' && empty($plan_meta[$k])) {
+function plan_meta_member_plan_api ($plan, $op) {
+    if ($op == 'delete' && !empty($plan['pid'])) {
+        crm_db_execute("
+            DELETE FROM `plan_meta`
+            WHERE `pid`=?
+        ", array((string)$plan['pid']));
+    }
+    return $plan;
+}
+
+/**
+ * Check and tidy plan meta values.
+ * @param $values An array of plan meta columns to values.
+ * @return The tidied values, or false after registering errors.
+ */
+function plan_meta_normalise ($values) {
+    $labels = plan_meta_field_labels();
+    $errors = array();
+    if (array_key_exists('tagstr', $values)) {
+        $values['tagstr'] = trim((string)$values['tagstr']);
+        if ($values['tagstr'] === plan_meta_tag_hint()) {
+            $values['tagstr'] = '';
+        }
+        if ($values['tagstr'] === '') {
+            $errors[] = "$labels[tagstr] is required";
+        } else if (strlen($values['tagstr']) > 255) {
+            $errors[] = "$labels[tagstr] must be 255 characters or fewer";
+        }
+    }
+    foreach (array('start', 'end') as $field) {
+        if (array_key_exists($field, $values)) {
+            $date = trim((string)$values[$field]);
+            if ($date === '') {
+                $values[$field] = null;
                 continue;
             }
-            if (isset($plan_meta[$k]) && $k != 'pmid') {
-                $clauses[] = "`$k`='" . mysqli_real_escape_string($db_connect, $plan_meta[$k]) . "' ";
+            $parts = explode('-', $date);
+            if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) || !checkdate((int)$parts[1], (int)$parts[2], (int)$parts[0])) {
+                $errors[] = "$labels[$field] must be a date (YYYY-MM-DD)";
+            } else {
+                $values[$field] = $date;
             }
         }
-        $sql = "
+    }
+    if (empty($errors) && !empty($values['start']) && !empty($values['end']) && $values['end'] < $values['start']) {
+        $errors[] = "$labels[end] must not be before $labels[start]";
+    }
+    if (!empty($errors)) {
+        foreach ($errors as $error) {
+            error_register($error);
+        }
+        return false;
+    }
+    return $values;
+}
+
+/**
+ * Save a plan meta data structure. If $plan_meta has a 'pmid' element, an existing plan meta data will
+ * be updated, otherwise a new plan meta data will be created.
+ * @param $plan_meta The plan meta data structure
+ * @return The plan meta data structure with as it now exists in the database,
+ *   or null on failure.
+ */
+function plan_meta_save ($plan_meta) {
+    $values = array();
+    foreach (array_keys(plan_meta_field_labels()) as $col) {
+        if (array_key_exists($col, $plan_meta)) {
+            $values[$col] = $plan_meta[$col];
+        }
+    }
+    if (!empty($plan_meta['pmid'])) {
+        // Update existing plan meta data
+        $current = crm_get_one('plan_meta', array('pmid' => $plan_meta['pmid']));
+        if (empty($current)) {
+            error_register('Meta-tag not found');
+            return null;
+        }
+        $values = plan_meta_normalise(array_merge(array('start' => $current['start'], 'end' => $current['end']), $values));
+        if ($values === false) {
+            return null;
+        }
+        $clauses = array();
+        foreach (array_keys($values) as $col) {
+            $clauses[] = "`$col`=?";
+        }
+        $params = array_values($values);
+        $params[] = $current['pmid'];
+        crm_db_execute("
             UPDATE `plan_meta`
             SET " . implode(', ', $clauses) . "
-            WHERE `pmid`='$esc_pmid'
-        ";
-        $res = mysqli_query($db_connect, $sql);
-        if (!$res) crm_error(mysqli_error($db_connect));
+            WHERE `pmid`=?
+        ", $params);
+        $pmid = $current['pmid'];
         message_register('Plan Meta Data updated');
     } else {
-        // Insert new plan meta data
-        $cols = array();
-        $values = array();
-        foreach ($fields as $k) {
-            if (isset($plan_meta[$k])) {
-                if ($k == 'end' && empty($plan_meta[$k])) {
-                    continue;
-                }
-                $cols[] = "`$k`";
-                $values[] = "'" . mysqli_real_escape_string($db_connect, $plan_meta[$k]) . "'";
-            }
+        // Insert new plan meta data for an existing plan
+        $pid = isset($plan_meta['pid']) ? (int)$plan_meta['pid'] : 0;
+        if (empty($pid) || !member_plan_data(array('pid' => $pid))) {
+            error_register('Meta-tag not saved: plan not found');
+            return null;
         }
-        $sql = "
+        if (!array_key_exists('tagstr', $values)) {
+            $values['tagstr'] = '';
+        }
+        $values = plan_meta_normalise($values);
+        if ($values === false) {
+            return null;
+        }
+        $values['pid'] = $pid;
+        $cols = array_keys($values);
+        crm_db_execute("
             INSERT INTO `plan_meta`
-            (" . implode(', ', $cols) . ")
+            (`" . implode('`, `', $cols) . "`)
             VALUES
-            (" . implode(', ', $values) . ")
-        ";
-        $res = mysqli_query($db_connect, $sql);
-        if (!$res) crm_error(mysqli_error($db_connect));
-        $esc_pmid = mysqli_insert_id($db_connect);
+            (" . implode(', ', array_fill(0, count($cols), '?')) . ")
+        ", array_values($values));
+        $pmid = crm_db_insert_id();
         message_register('Plan Meta Data added');
     }
-    return crm_get_one('plan_meta', array('pmid'=>$esc_pmid));
+    return crm_get_one('plan_meta', array('pmid' => $pmid));
 }
 
 /**
@@ -322,15 +409,14 @@ function plan_meta_save ($plan_meta) {
  * @param $plan_meta The plan meta data data structure to delete, must have a 'pmid' element.
  */
 function plan_meta_delete ($plan_meta) {
-    global $db_connect;
-    $esc_pmid = mysqli_real_escape_string($db_connect, $plan_meta['pmid']);
-    $sql = "
+    if (empty($plan_meta['pmid'])) {
+        return;
+    }
+    $deleted = crm_db_execute("
         DELETE FROM `plan_meta`
-        WHERE `pmid`='$esc_pmid'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    if (mysqli_affected_rows($db_connect) > 0) {
+        WHERE `pmid`=?
+    ", array((string)$plan_meta['pmid']));
+    if ($deleted > 0) {
         message_register('Plan Meta Data deleted.');
     }
 }
@@ -338,105 +424,71 @@ function plan_meta_delete ($plan_meta) {
 // Table data structures ///////////////////////////////////////////////////////
 
 /**
- * Return a table structure for a table of meta tag assignments.
- * displays the tag data all in one row ( a column each )
+ * Return a table structure for a table of meta tag assignments, with one
+ * row per plan and one column per tag.
  * @param $opts The options to pass to plan_meta_data().
  * @return The table structure.
  */
-function plan_meta_cross_table ($opts) {
-    global $db_connect;
-    // Determine settings
-    $export = false;
-    foreach ($opts as $option => $value) {
-        switch ($option) {
-            case 'export':
-                $export = $value;
-                break;
-        }
-    }
-    // Get plan data
-    $data = plan_meta_data($opts);
-    if (count($data) < 1) {
-        return array();
-    }
-    // Initialize table
+function plan_meta_cross_table ($opts = array()) {
     $table = array(
-        "id" => ''
-        , "class" => ''
-        , "rows" => array()
-        , "columns" => array()
+        'id' => ''
+        , 'class' => ''
+        , 'rows' => array()
+        , 'columns' => array()
     );
-    $tableid = 0 ;
-    $uniq = array();
-    // determine max/total number of tags, as we'll use one column for each:
-    $sql = "
-        SELECT distinct tagstr
-        FROM plan_meta
-        ORDER BY tagstr ASC
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    $count = mysqli_num_rows($res); // just one row.
+    if (!user_access('plan_meta_view')) {
+        return $table;
+    }
+    if (!is_array($opts)) {
+        $opts = array();
+    }
+    $export = !empty($opts['export']);
+    $opts['join'] = array('plan');
+    $data = crm_get_data('plan_meta', $opts);
+    if (empty($data)) {
+        return $table;
+    }
+    // One column per tag, and one row per plan
     $tags = array();
-    while ($row = mysqli_fetch_array($res, MYSQL_NUM)) {
-        $tags[] = $row[0];
-    }
-    // Add column headers
-    if (user_access('plan_meta_view')) {
-        $table['columns'][] = array("title"=>'Name', 'class'=>'', 'id'=>''); // column 1
-        for ( $i = 0 ; $i < $count; $i++) {
-            $table['columns'][] = array("title"=>$tags[$i], 'class'=>'', 'id'=>''); // column 2 -> almost end
-        }
-    }
-    // Add ops column
-    if (!$export && (user_access('plan_meta_edit'))) {
-        $table['columns'][] = array('title'=>'Ops','class'=>''); // last column.
-    }
-    // Add row data
+    $plans = array();
     foreach ($data as $plan_meta) {
-        // Add meta data
-        $row = array();
-        // plan not already on screen, add them, and all details, and first tag.
-        if (!array_key_exists($plan_meta['pid'], $uniq)) {
-            $uniq[$plan_meta['pid']] = $tableid;
-            if (user_access('plan_meta_view')) {
-                // Add cells
-                $row[] = theme('member_plan_name', $plan_meta['pid'], true);
-                // insert new tag in new row at a fixed offset.
-                for ($i = 0 ; $i < $count+1; $i++) {
-                    if ($table['columns'][$i]['title'] == $plan_meta['tagstr']) {
-                        $row[$i] = '<input type="checkbox" name="'.$plan_meta['tagstr'].'" value="1" checked="checked" disabled=true/>';
-                    } else {
-                        if (!array_key_exists($i, $row)) {
-                            $row[$i] = '';
-                        }
-                    }
-                }
-            }
-            if (!$export && (user_access('plan_meta_edit') || user_access('plan_meta_delete'))) {
-                // Construct ops array
-                $ops = array();
-                // Add edit op
-                if (user_access('plan_meta_edit')) {
-                    $ops[] = '<a href=' . crm_url('plan&pid=' . $plan_meta['pid'] . '#tab-meta-tags') . '>edit</a>';
-                }
-                // Add ops row
-                $row[] = join(' ', $ops);
-            }
-            $table['rows'][$tableid] = $row;
-            $tableid++;
-        } else {
-            // plan already onscreen, just add additional tag for them ...
-            $previd = $uniq[$plan_meta['pid']];
-            $row = $table['rows'][$previd];
-            // insert new tag to existing row:
-            for ($i = 1 ; $i < $count+1; $i++) {
-                if ($table['columns'][$i]['title'] == $plan_meta['tagstr']) {
-                    $row[$i] = '<input type="checkbox" name="'.$plan_meta['tagstr'].'" value="1" checked="checked" disabled=true/>';
-                }
-            }
-            $table['rows'][$previd] = $row;
+        $tags[$plan_meta['tagstr']] = true;
+        if (!array_key_exists($plan_meta['pid'], $plans)) {
+            $plans[$plan_meta['pid']] = array(
+                'plan' => isset($plan_meta['member_plan']) ? $plan_meta['member_plan'] : array('pid' => $plan_meta['pid'], 'name' => '')
+                , 'tags' => array()
+            );
         }
+        $plans[$plan_meta['pid']]['tags'][$plan_meta['tagstr']] = true;
+    }
+    $tags = array_keys($tags);
+    sort($tags);
+    uasort($plans, function ($a, $b) {
+        return strcasecmp((string)$a['plan']['name'], (string)$b['plan']['name']);
+    });
+    $show_ops = !$export && user_access('plan_meta_edit');
+    $table['columns'][] = array('title' => 'Name', 'class' => '', 'id' => '');
+    foreach ($tags as $tag) {
+        $table['columns'][] = array('title' => crm_escape($tag), 'class' => '', 'id' => '');
+    }
+    if ($show_ops) {
+        $table['columns'][] = array('title' => 'Ops', 'class' => '');
+    }
+    foreach ($plans as $pid => $entry) {
+        $row = array();
+        $row[] = $export ? crm_escape($entry['plan']['name']) : theme('member_plan_name', $entry['plan'], user_access('member_plan_edit'));
+        foreach ($tags as $tag) {
+            $has = array_key_exists($tag, $entry['tags']);
+            if ($export) {
+                $row[] = $has ? 'Yes' : '';
+            } else {
+                $row[] = $has ? '<input type="checkbox" value="1" checked="checked" disabled="disabled"/>' : '';
+            }
+        }
+        if ($show_ops) {
+            $row[] = '<a href="' . crm_escape(crm_url('plan&pid=' . (int)$pid . '&tab=meta-tags')) . '">edit</a>';
+        }
+        $table['rows'][] = $row;
     }
     return $table;
 }
@@ -446,66 +498,53 @@ function plan_meta_cross_table ($opts) {
  * @param $opts The options to pass to plan_meta_data().
  * @return The table structure.
  */
-function plan_meta_table ($opts) {
-    // Determine settings
-    $export = false;
-    foreach ($opts as $option => $value) {
-        switch ($option) {
-            case 'export':
-                $export = $value;
-                break;
-        }
-    }
-    // Get plan data
-    $data = crm_get_data('plan_meta', $opts);
-    if (count($data) < 1) {
-        return array();
-    }
-    // Initialize table
+function plan_meta_table ($opts = array()) {
     $table = array(
-        "id" => ''
-        , "class" => ''
-        , "rows" => array()
-        , "columns" => array()
+        'id' => ''
+        , 'class' => ''
+        , 'rows' => array()
+        , 'columns' => array()
     );
-    // Add columns
-    if (user_access('plan_meta_view')) {
-        if (array_key_exists('join', $opts) && in_array('plan', $opts['join'])) {
-            $table['columns'][] = array("title"=>'Name', 'class'=>'', 'id'=>'');
-        }
-        $table['columns'][] = array("title"=>'MetaTag', 'class'=>'', 'id'=>'');
-        $table['columns'][] = array("title"=>'Start', 'class'=>'', 'id'=>'');
-        $table['columns'][] = array("title"=>'End', 'class'=>'', 'id'=>'');
+    if (!user_access('plan_meta_view')) {
+        return $table;
     }
-    // Add ops column
-    if (!$export && (user_access('plan_meta_edit') || user_access('plan_meta_delete'))) {
-        $table['columns'][] = array('title'=>'Ops','class'=>'');
+    if (!is_array($opts)) {
+        $opts = array();
     }
-    // Add rows
+    $export = !empty($opts['export']);
+    $show_name = !empty($opts['join']) && is_array($opts['join']) && in_array('plan', $opts['join']);
+    $data = crm_get_data('plan_meta', $opts);
+    if (empty($data)) {
+        return $table;
+    }
+    // Columns
+    $show_ops = !$export && (user_access('plan_meta_edit') || user_access('plan_meta_delete'));
+    if ($show_name) {
+        $table['columns'][] = array('title' => 'Name', 'class' => '', 'id' => '');
+    }
+    foreach (array('Meta-Tag', 'Since', 'Until') as $title) {
+        $table['columns'][] = array('title' => $title, 'class' => '', 'id' => '');
+    }
+    if ($show_ops) {
+        $table['columns'][] = array('title' => 'Ops', 'class' => '');
+    }
+    // Rows
     foreach ($data as $plan_meta) {
-        // Add meta data
         $row = array();
-        if (user_access('plan_meta_view')) {
-            // Add cells
-            if (array_key_exists('join', $opts) && in_array('plan', $opts['join'])) {
-                $row[] = theme('member_plan_name', $pid_to_plan[$plan_meta['pid']], true);
-            }
-            $row[] = $plan_meta['tagstr'];
-            $row[] = $plan_meta['start'];
-            $row[] = $plan_meta['end'];
+        if ($show_name) {
+            $row[] = theme('member_plan_name', isset($plan_meta['member_plan']) ? $plan_meta['member_plan'] : $plan_meta['pid'], true);
         }
-        if (!$export && (user_access('plan_meta_edit') || user_access('plan_meta_delete'))) {
-            // Construct ops array
+        $row[] = crm_escape($plan_meta['tagstr']);
+        $row[] = crm_escape($plan_meta['start']);
+        $row[] = crm_escape($plan_meta['end']);
+        if ($show_ops) {
             $ops = array();
-            // Add edit op
             if (user_access('plan_meta_edit')) {
-                $ops[] = '<a href=' . crm_url('plan_meta&pmid=' . $plan_meta['pmid'] . '#tab-edit') . '>edit</a> ';
+                $ops[] = '<a href="' . crm_escape(crm_url('plan_meta&pmid=' . (int)$plan_meta['pmid'] . '&tab=edit')) . '">edit</a>';
             }
-            // Add delete op
             if (user_access('plan_meta_delete')) {
-                $ops[] = '<a href=' . crm_url('delete&type=plan_meta&id=' . $plan_meta['pmid']) . '>delete</a>';
+                $ops[] = '<a href="' . crm_escape(crm_url('delete&type=plan_meta&id=' . (int)$plan_meta['pmid'])) . '">delete</a>';
             }
-            // Add ops row
             $row[] = join(' ', $ops);
         }
         $table['rows'][] = $row;
@@ -523,7 +562,6 @@ function plan_meta_table ($opts) {
 function plan_meta_add_form ($pid) {
     // Ensure user is allowed to edit metas
     if (!user_access('plan_meta_edit')) {
-        error_register('User does not have permission: plan_meta_edit');
         return null;
     }
     // Create form structure
@@ -541,9 +579,10 @@ function plan_meta_add_form ($pid) {
                 , 'fields' => array(
                     array(
                         'type' => 'text'
-                        , 'label' => 'MetaTag'
+                        , 'label' => 'Meta-Tag'
                         , 'name' => 'tagstr'
-                        , 'value' => '[please enter a meaningful metatag here]'
+                        , 'value' => plan_meta_tag_hint()
+                        , 'defaultClear' => true
                     )
                     , array(
                         'type' => 'text'
@@ -577,20 +616,15 @@ function plan_meta_add_form ($pid) {
 function plan_meta_edit_form ($pmid) {
     // Ensure user is allowed to edit meta
     if (!user_access('plan_meta_edit')) {
-        error_register('User does not have permission: plan_meta_edit');
         return null;
     }
     // Get meta data
-    $data = crm_get_data('plan_meta', array('pmid'=>$pmid));
-    $plan_meta = $data[0];
-    if (empty($plan_meta) || count($plan_meta) < 1) {
-        return array();
+    $plan_meta = empty($pmid) ? array() : crm_get_one('plan_meta', array('pmid' => $pmid, 'join' => array('plan')));
+    if (empty($plan_meta)) {
+        return null;
     }
-    // Get corresponding plan data
-    $data = member_plan_data(array('pid'=>$plan_meta['pid']));
-    $plan = $data[0];
     // Construct plan name
-    $name = theme('member_plan_name', $plan, true);
+    $name = isset($plan_meta['member_plan']) ? $plan_meta['member_plan']['name'] : '';
     // Create form structure
     $form = array(
         'type' => 'form'
@@ -625,7 +659,7 @@ function plan_meta_edit_form ($pmid) {
                     )
                     , array(
                         'type' => 'text'
-                        , 'label' => 'Tag'
+                        , 'label' => 'Meta-Tag'
                         , 'name' => 'tagstr'
                         , 'value' => $plan_meta['tagstr']
                     )
@@ -648,14 +682,15 @@ function plan_meta_edit_form ($pmid) {
 function plan_meta_delete_form ($pmid) {
     // Ensure user is allowed to delete metas
     if (!user_access('plan_meta_delete')) {
-        error_register('User does not have permission: plan_meta_delete');
         return null;
     }
     // Get meta data
-    $data = crm_get_data('plan_meta',array('pmid'=>$pmid));
-    $plan_meta = $data[0];
+    $plan_meta = empty($pmid) ? array() : crm_get_one('plan_meta', array('pmid' => $pmid));
+    if (empty($plan_meta)) {
+        return null;
+    }
     // Construct meta name
-    $plan_meta_name = "meta:$plan_meta[pmid] tagstr:$plan_meta[tagstr] $plan_meta[start] -- $plan_meta[end]";
+    $plan_meta_name = crm_escape("meta:{$plan_meta['pmid']} tagstr:{$plan_meta['tagstr']} {$plan_meta['start']} -- {$plan_meta['end']}");
     // Create form structure
     $form = array(
         'type' => 'form'
@@ -705,15 +740,20 @@ function plan_meta_command ($command, &$url, &$params) {
  * @return The url to display on completion.
  */
 function command_plan_meta_add() {
-    global $esc_post;
+    $pid = isset($_POST['pid']) ? (int)$_POST['pid'] : 0;
     // Verify permissions
     if (!user_access('plan_meta_edit')) {
         error_register('Permission denied: plan_meta_edit');
-        return crm_url('plan_meta&pmid=' . $esc_post['pmid']);
+        return empty($pid) ? crm_url() : crm_url('plan&pid=' . $pid);
     }
     // Save meta data
-    plan_meta_save($_POST);
-    return crm_url('plan&pid=' . $_POST['pid'] . '&tab=metas');
+    plan_meta_save(array(
+        'pid' => $pid
+        , 'tagstr' => isset($_POST['tagstr']) ? $_POST['tagstr'] : ''
+        , 'start' => isset($_POST['start']) ? $_POST['start'] : ''
+        , 'end' => isset($_POST['end']) ? $_POST['end'] : ''
+    ));
+    return empty($pid) ? crm_url('plan_metas') : crm_url('plan&pid=' . $pid . '&tab=meta-tags');
 }
 
 /**
@@ -721,15 +761,23 @@ function command_plan_meta_add() {
  * @return The url to display on completion.
  */
 function command_plan_meta_update() {
-    global $esc_post;
+    $pmid = isset($_POST['pmid']) ? (int)$_POST['pmid'] : 0;
     // Verify permissions
     if (!user_access('plan_meta_edit')) {
         error_register('Permission denied: plan_meta_edit');
-        return crm_url('plan_meta&pmid=' . $_POST['pmid']);
+        return crm_url('plan_meta&pmid=' . $pmid);
+    }
+    if (empty($pmid)) {
+        error_register('Meta-tag not found');
+        return crm_url('plan_metas');
     }
     // Save meta data
-    plan_meta_save($_POST);
-    return crm_url('plan_meta&pmid=' . $esc_post['pmid'] . '&tab=edit');
+    $values = array('pmid' => $pmid);
+    foreach (array_keys(plan_meta_field_labels()) as $field) {
+        $values[$field] = isset($_POST[$field]) ? $_POST[$field] : '';
+    }
+    plan_meta_save($values);
+    return crm_url('plan_meta&pmid=' . $pmid . '&tab=edit');
 }
 
 /**
@@ -737,14 +785,19 @@ function command_plan_meta_update() {
  * @return The url to display on completion.
  */
 function command_plan_meta_delete() {
-    global $esc_post;
+    $pmid = isset($_POST['pmid']) ? (int)$_POST['pmid'] : 0;
     // Verify permissions
     if (!user_access('plan_meta_delete')) {
         error_register('Permission denied: plan_meta_delete');
-        return crm_url('plan_meta&pmid=' . $esc_post['pmid']);
+        return crm_url('plan_meta&pmid=' . $pmid);
     }
-    plan_meta_delete($_POST);
-    return crm_url('plans');
+    $plan_meta = empty($pmid) ? array() : crm_get_one('plan_meta', array('pmid' => $pmid));
+    if (empty($plan_meta)) {
+        error_register('Meta-tag not found');
+        return crm_url('plan_metas');
+    }
+    plan_meta_delete($plan_meta);
+    return crm_url('plan&pid=' . (int)$plan_meta['pid'] . '&tab=meta-tags');
 }
 
 // Pages ///////////////////////////////////////////////////////////////////////
@@ -770,41 +823,37 @@ function plan_meta_page (&$page_data, $page_name, $options) {
     switch ($page_name) {
         case 'plan':
             // Capture plan id
-            $pid = $options['pid'];
-            if (empty($pid)) {
+            $pid = isset($options['pid']) ? $options['pid'] : '';
+            if (empty($pid) || !user_access('plan_meta_view') || !member_plan_data(array('pid' => $pid))) {
                 return;
             }
-            // Add metas tab
-            if (user_access('plan_meta_view')) {
-                $plan_metas = theme('table', crm_get_table('plan_meta', array('pid' => $pid)));
-                if (user_access('plan_meta_edit')) {
-                    $plan_metas .= theme('form', crm_get_form('plan_meta_add', $pid)); // this is where we put the "Add Meta-Tag Assignment" form on the page
-                }
-                page_add_content_bottom($page_data, $plan_metas, 'Meta-Tags');
+            // Add meta-tags tab
+            $plan_metas = theme('table', crm_get_table('plan_meta', array('pid' => $pid)));
+            if (user_access('plan_meta_edit')) {
+                $plan_metas .= theme('form', crm_get_form('plan_meta_add', $pid));
             }
+            page_add_content_bottom($page_data, $plan_metas, 'Meta-Tags');
             break;
         case 'plan_metas':
+            if (!user_access('plan_meta_view')) {
+                return;
+            }
             // Set page title
             page_set_title($page_data, 'Plan Meta-Tags');
-            // Add view tab
-            if (user_access('plan_meta_view')) {
-                // meta_cross_table ( displays tags across the screen, not down )
-                $plan_metas = theme('table', crm_get_table('plan_meta_cross', array('join'=>array('contact', 'member'), 'show_export'=>true)));
-                page_add_content_top($page_data, $plan_metas, 'View');
-            }
+            // Add view tab, with tags across the screen rather than down
+            $plan_metas = theme('table', crm_get_table('plan_meta_cross', array('show_export' => true)));
+            page_add_content_top($page_data, $plan_metas, 'View');
             break;
         case 'plan_meta':
             // Capture meta id
-            $pmid = $options['pmid'];
-            if (empty($pmid)) {
+            $pmid = isset($options['pmid']) ? $options['pmid'] : '';
+            if (empty($pmid) || !user_access('plan_meta_edit') || !crm_get_one('plan_meta', array('pmid' => $pmid))) {
                 return;
             }
             // Set page title
             page_set_title($page_data, plan_meta_description($pmid));
             // Add edit tab
-            if (user_access('plan_meta_edit')) {
-                page_add_content_top($page_data, theme('form', crm_get_form('plan_meta_edit', $pmid)), 'Edit');
-            }
+            page_add_content_top($page_data, theme('form', crm_get_form('plan_meta_edit', $pmid)), 'Edit');
             break;
     }
 }

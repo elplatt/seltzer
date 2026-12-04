@@ -24,11 +24,10 @@
  * @return A comma-separated list of user emails.
  * @param $opts - Options to pass to member_data().
  */
-function member_email_report ($opts) {
+function member_email_report ($opts = array()) {
     $result = array();
-    $data = member_data($opts);
-    foreach ($data as $row) {
-        $email = trim($row['contact']['email']);
+    foreach (member_data($opts) as $row) {
+        $email = trim((string)$row['contact']['email']);
         if (!empty($email)) {
             $result[] = $email;
         }
@@ -40,19 +39,16 @@ function member_email_report ($opts) {
  * @return the earliest date of any membership.
  */
 function member_membership_earliest_date () {
-    global $db_connect;
-    $sql = "
+    $rows = crm_db_select("
         SELECT `start`
         FROM `membership`
         ORDER BY `start` ASC
         LIMIT 1
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    $row = mysqli_fetch_assoc($res);
-    if (!$row) {
+    ");
+    if (empty($rows)) {
         return '';
     }
-    return $row['start'];
+    return $rows[0]['start'];
 }
 
 /**
@@ -62,13 +58,15 @@ function member_statistics () {
     global $db_connect;
     // Get plans and earliest date
     $plans = crm_map(member_plan_data(), 'pid');
+    if (empty($plans)) {
+        return '[]';
+    }
     $results = array();
     foreach ($plans as $pid => $plan) {
         $results[$pid] = array();
     }
     $earliest = member_membership_earliest_date();
     if (empty($earliest)) {
-        message_register('No membership data available.');
         return '[]';
     }
     // Generate list of months
@@ -78,7 +76,7 @@ function member_statistics () {
     for ($months = $start; $months <= $now; $months++) {
         $year = floor($months/12);
         $month = $months % 12 + 1;
-        $dates[] = "('$year-$month-01')";
+        $dates[] = sprintf("('%04d-%02d-01')", $year, $month);
     }
     // Create temporary table with dates
     $sql = "
@@ -135,5 +133,6 @@ function member_statistics () {
             , 'values' => $v
         );
     }
-    return json_encode($indexed);
+    // Safe to place inside a <script> element
+    return json_encode($indexed, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
 }
