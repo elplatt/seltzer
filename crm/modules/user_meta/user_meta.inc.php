@@ -52,7 +52,7 @@ function user_meta_permissions () {
 /**
  * Install or upgrade this module.
  * @param $old_revision The last installed revision of this module, or 0 if the
- * module has never been installed.
+ *   module has never been installed.
  */
 function user_meta_install($old_revision = 0) {
     global $db_connect;
@@ -111,139 +111,111 @@ function user_meta_install($old_revision = 0) {
     }
 }
 
+// Field definitions ///////////////////////////////////////////////////////////
+
+/**
+ * @return An array mapping user meta columns to form labels.
+ */
+function user_meta_field_labels () {
+    return array(
+        'tagstr' => 'Meta-Tag'
+        , 'start' => 'Since'
+        , 'end' => 'Until'
+    );
+}
+
+/**
+ * @return The hint shown in an empty Meta-Tag box, which is never saved as a tag.
+ */
+function user_meta_tag_hint () {
+    return '[please enter a meaningful metatag here]';
+}
+
 // Utility functions ///////////////////////////////////////////////////////////
 
 /**
- * Generate a descriptive string for a single Meta-Tag .
+ * Users with user_meta_edit see everyone's meta-tags; other users with
+ * user_meta_view see only their own.
+ * @param $cid The contact whose meta-tags are being viewed.
+ * @return true if the current user may view them.
+ */
+function user_meta_user_can_view ($cid) {
+    if (user_access('user_meta_edit')) {
+        return true;
+    }
+    return user_access('user_meta_view') && !empty($cid) && user_id() == $cid;
+}
+
+/**
+ * Generate a descriptive string for a single meta-tag assignment.
  * @param $umid The umid of the meta-tag to describe.
- * @return The description string.
+ * @return The description string (HTML-escaped).
  */
 function user_meta_description ($umid) {
-    // Get meta data
-    $data = crm_get_data('user_meta', array('umid' => $umid));
-    if (empty($data)) {
+    $user_meta = empty($umid) ? array() : crm_get_one('user_meta', array('umid' => $umid));
+    if (empty($user_meta) || !user_meta_user_can_view($user_meta['cid'])) {
         return '';
     }
-    $user_meta = $data[0];
-    // Construct description
-    $description = 'Meta ';
-    $description .= $user_meta['tagstr'];
-    return $description;
+    return crm_escape('Meta ' . $user_meta['tagstr']);
 }
 
 // DB to Object mapping ////////////////////////////////////////////////////////
 
 /**
  * Return data for one or more meta-tag assignments.
- * @param $opts An associative array of options, possible metas are:
- * 'umid' If specified, returns a single member with the matching meta id;
- * 'cid' If specified, returns all metas assigned to the contact with specified id;
- * 'filter' An array mapping filter names to filter values;
- * 'join' A list of tables to join to the meta table.
+ * @param $opts An associative array of options, possible keys are:
+ *   'umid' If specified, returns the assignment with this id;
+ *   'cid' If specified, returns the assignments of this contact (or contacts if an array);
+ *   'filter' An array mapping filter names to filter values; 'active' true
+ *     returns current assignments, false ended or unstarted ones;
+ *   'join' A list of tables to join; 'contact' adds each contact's data.
  * @return An array with each element representing a single meta-tag assignment.
  */
 function user_meta_data ($opts = array()) {
-    global $db_connect;
-    // Determine joins
-    $join_contact = false;
-    $join_member = false;
-    if (array_key_exists('join', $opts)) {
-        foreach ($opts['join'] as $table) {
-            if ($table === 'contact') {
-                $join_contact = true;
-            }
-            if ($table === 'member') {
-                $join_member = true;
-            }
-        }
+    // An empty list of cids matches no assignments
+    if (isset($opts['cid']) && is_array($opts['cid']) && empty($opts['cid'])) {
+        return array();
     }
-    // Create map from cids to contact names if necessary
-    // TODO: Add filters for speed
-    if ($join_contact) {
-        $contacts = contact_data();
-        $cidToContact = array();
-        foreach ($contacts as $contact) {
-            $cidToContact[$contact['cid']] = $contact;
-        }
-    }
-    if ($join_member) {
-        $members = member_data();
-        $cidToMember = array();
-        foreach ($members as $member) {
-            $cidToMember[$member['cid']] = $member;
-        }
-    }
-    // Query database
     $sql = "
-        SELECT
-        `umid`
-        , `cid`
-        , `start`
-        , `end`
-        , `tagstr`
+        SELECT `umid`, `cid`, `start`, `end`, `tagstr`
         FROM `user_meta`
         WHERE 1
     ";
+    $params = array();
     if (!empty($opts['umid'])) {
-        $esc_umid = mysqli_real_escape_string($db_connect, $opts['umid']);
-        $sql .= "
-            AND `umid`='$esc_umid'
-        ";
+        $sql .= " AND `umid`=? ";
+        $params[] = $opts['umid'];
     }
     if (!empty($opts['cid'])) {
-        $cid = $opts['cid'][0];
-        $esc_cid = mysqli_real_escape_string($db_connect, $cid);
-        $sql .= "
-            AND `cid`='$esc_cid'
-        ";
+        $cids = is_array($opts['cid']) ? array_values($opts['cid']) : array($opts['cid']);
+        $sql .= " AND `cid` IN (" . implode(',', array_fill(0, count($cids), '?')) . ") ";
+        $params = array_merge($params, $cids);
     }
-    if (!empty($opts['filter'])) {
-        foreach ($opts['filter'] as $name => $param) {
-            switch ($name) {
-                case 'active':
-                    if ($param) {
-                        $sql .= "
-                            AND (`start` IS NOT NULL AND `end` IS NULL)
-                        ";
-                    } else {
-                        $sql .= "
-                            AND (`start` IS NULL OR `end` IS NOT NULL)
-                        ";
-                    }
-                    break;
+    if (isset($opts['filter']['active'])) {
+        if ($opts['filter']['active']) {
+            $sql .= " AND `start` IS NOT NULL AND `start` <= CURDATE() AND (`end` IS NULL OR `end` >= CURDATE()) ";
+        } else {
+            $sql .= " AND (`start` IS NULL OR `start` > CURDATE() OR `end` < CURDATE()) ";
+        }
+    }
+    $sql .= " ORDER BY `tagstr`, `umid` ASC ";
+    $user_metas = crm_db_select($sql, $params);
+    // Join contacts
+    if (!empty($opts['join']) && in_array('contact', $opts['join']) && !empty($user_metas)) {
+        $cids = array();
+        foreach ($user_metas as $user_meta) {
+            $cids[$user_meta['cid']] = $user_meta['cid'];
+        }
+        $cid_to_contact = array();
+        foreach (crm_get_data('contact', array('cid' => array_values($cids))) as $contact) {
+            $cid_to_contact[$contact['cid']] = $contact;
+        }
+        foreach ($user_metas as $i => $user_meta) {
+            if (array_key_exists($user_meta['cid'], $cid_to_contact)) {
+                $user_metas[$i]['contact'] = $cid_to_contact[$user_meta['cid']];
             }
         }
     }
-    $sql .= "
-        ORDER BY `tagstr` ASC
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    // Store data
-    $user_metas = array();
-    $row = mysqli_fetch_assoc($res);
-    while (!empty($row)) {
-        $user_meta = array(
-            'umid' => $row['umid']
-            , 'cid' => $row['cid']
-            , 'start' => $row['start']
-            , 'end' => $row['end']
-            , 'tagstr' => $row['tagstr']
-        );
-        if ($join_contact) {
-            if (array_key_exists($row['cid'], $cidToContact)) {
-                $user_meta['contact'] = $cidToContact[$row['cid']];
-            }
-        }
-        if ($join_member) {
-            if (array_key_exists($row['cid'], $cidToMember)) {
-                $user_meta['member'] = $cidToMember[$row['cid']];
-            }
-        }
-        $user_metas[] = $user_meta;
-        $row = mysqli_fetch_assoc($res);
-    }
-    // Return data
     return $user_metas;
 }
 
@@ -262,21 +234,15 @@ function user_meta_data_alter ($type, $data = array(), $opts = array()) {
             foreach ($data as $contact) {
                 $cids[] = $contact['cid'];
             }
-            // Add the cids to the options
-            $user_meta_opts = $opts;
-            $user_meta_opts['cid'] = $cids;
-            // Get an array of user meta data structures for each cid
-            $user_meta_data = crm_get_data('user_meta', $user_meta_opts);
-            // Create a map from cid to an array of user meta data structures
+            // Map each cid to its meta-tag assignments
             $cid_to_user_metas = array();
-            foreach ($user_meta_data as $user_meta) {
+            foreach (crm_get_data('user_meta', array('cid' => $cids)) as $user_meta) {
                 $cid_to_user_metas[$user_meta['cid']][] = $user_meta;
             }
-            // Add user meta data structures to the contact structures
+            // Add the assignments to the contact structures
             foreach ($data as $i => $contact) {
                 if (array_key_exists($contact['cid'], $cid_to_user_metas)) {
-                    $user_metas = $cid_to_user_metas[$contact['cid']];
-                    $data[$i]['user_metas'] = $user_metas;
+                    $data[$i]['user_metas'] = $cid_to_user_metas[$contact['cid']];
                 }
             }
             break;
@@ -285,76 +251,143 @@ function user_meta_data_alter ($type, $data = array(), $opts = array()) {
 }
 
 /**
- * Save a user meta data structure. If $user_meta has a 'umid' element, an existing user meta data will
- * be updated, otherwise a new user meta data will be created.
- * @param $umid The user meta data structure
- * @return The user meta data structure with as it now exists in the database.
+ * Remove a contact's meta-tags when the contact is deleted.
+ * @param $contact The contact data array.
+ * @param $op The operation being performed.
+ * @return The contact data array.
  */
-function user_meta_save ($user_meta) {
-    global $db_connect;
-    // Escape values
-    $fields = array('umid', 'cid', 'tagstr', 'start', 'end');
-    if (isset($user_meta['umid'])) {
-        // Update existing user meta data
-        $esc_umid = mysqli_real_escape_string($db_connect, $user_meta['umid']);
-        $clauses = array();
-        foreach ($fields as $k) {
-            if ($k == 'end' && empty($user_meta[$k])) {
-                continue;
-            }
-            if (isset($user_meta[$k]) && $k != 'umid') {
-                $clauses[] = "`$k`='" . mysqli_real_escape_string($db_connect, $user_meta[$k]) . "' ";
-            }
-        }
-        $sql = "
-            UPDATE `user_meta`
-            SET " . implode(', ', $clauses) . "
-            WHERE `umid`='$esc_umid'
-        ";
-        $res = mysqli_query($db_connect, $sql);
-        if (!$res) crm_error(mysqli_error($db_connect));
-        message_register('User Meta Data updated');
-    } else {
-        // Insert new user meta data
-        $cols = array();
-        $values = array();
-        foreach ($fields as $k) {
-            if (isset($user_meta[$k])) {
-                if ($k == 'end' && empty($user_meta[$k])) {
-                    continue;
-                }
-                $cols[] = "`$k`";
-                $values[] = "'" . mysqli_real_escape_string($db_connect, $user_meta[$k]) . "'";
-            }
-        }
-        $sql = "
-            INSERT INTO `user_meta`
-            (" . implode(', ', $cols) . ")
-            VALUES
-            (" . implode(', ', $values) . ")
-        ";
-        $res = mysqli_query($db_connect, $sql);
-        if (!$res) crm_error(mysqli_error($db_connect));
-        $esc_umid = mysqli_insert_id($db_connect);
-        message_register('User Meta Data added');
+function user_meta_contact_api ($contact, $op) {
+    if ($op === 'delete' && !empty($contact['cid'])) {
+        crm_db_execute("DELETE FROM `user_meta` WHERE `cid`=?", array($contact['cid']));
     }
-    return crm_get_one('user_meta', array('umid'=>$esc_umid));
+    return $contact;
 }
 
 /**
- * Delete a piece of user meta data.
- * @param $user_meta The user meta data data structure to delete, must have a 'umid' element.
+ * Validate and normalise meta-tag values before they are written.
+ * @param $values An associative array of user meta columns to values.
+ * @return The normalised array, or false if any value is invalid.
+ */
+function user_meta_normalise ($values) {
+    $labels = user_meta_field_labels();
+    $errors = array();
+    if (array_key_exists('tagstr', $values)) {
+        $values['tagstr'] = trim((string)$values['tagstr']);
+        if ($values['tagstr'] === user_meta_tag_hint()) {
+            $values['tagstr'] = '';
+        }
+        if ($values['tagstr'] === '') {
+            $errors[] = "$labels[tagstr] is required";
+        } else if (strlen($values['tagstr']) > 255) {
+            $errors[] = "$labels[tagstr] must be 255 characters or fewer";
+        }
+    }
+    foreach (array('start', 'end') as $field) {
+        if (array_key_exists($field, $values)) {
+            $date = trim((string)$values[$field]);
+            if ($date === '') {
+                $values[$field] = null;
+                continue;
+            }
+            $parts = explode('-', $date);
+            if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) || !checkdate((int)$parts[1], (int)$parts[2], (int)$parts[0])) {
+                $errors[] = "$labels[$field] must be a date (YYYY-MM-DD)";
+            } else {
+                $values[$field] = $date;
+            }
+        }
+    }
+    if (empty($errors) && !empty($values['start']) && !empty($values['end']) && $values['end'] < $values['start']) {
+        $errors[] = "$labels[end] must not be before $labels[start]";
+    }
+    if (!empty($errors)) {
+        foreach ($errors as $error) {
+            error_register($error);
+        }
+        return false;
+    }
+    return $values;
+}
+
+/**
+ * Save a meta-tag assignment. If $user_meta has a 'umid' element, an existing
+ * assignment is updated (its contact never changes), otherwise a new one is
+ * created for the contact in 'cid'.
+ * @param $user_meta The user meta data structure.
+ * @return The assignment as it now exists in the database, or null on failure.
+ */
+function user_meta_save ($user_meta) {
+    $values = array();
+    foreach (array_keys(user_meta_field_labels()) as $col) {
+        if (array_key_exists($col, $user_meta)) {
+            $values[$col] = $user_meta[$col];
+        }
+    }
+    if (!empty($user_meta['umid'])) {
+        // Update existing assignment
+        $current = crm_get_one('user_meta', array('umid' => $user_meta['umid']));
+        if (empty($current)) {
+            error_register('Meta-tag not found');
+            return null;
+        }
+        $values = user_meta_normalise(array_merge(array('start' => $current['start'], 'end' => $current['end']), $values));
+        if ($values === false) {
+            return null;
+        }
+        $clauses = array();
+        foreach (array_keys($values) as $col) {
+            $clauses[] = "`$col`=?";
+        }
+        $params = array_values($values);
+        $params[] = $current['umid'];
+        crm_db_execute("
+            UPDATE `user_meta`
+            SET " . implode(', ', $clauses) . "
+            WHERE `umid`=?
+        ", $params);
+        $umid = $current['umid'];
+        message_register('User Meta Data updated');
+    } else {
+        // Insert new assignment
+        $cid = isset($user_meta['cid']) ? (int)$user_meta['cid'] : 0;
+        if (empty($cid) || !crm_get_one('contact', array('cid' => $cid))) {
+            error_register('Meta-tag not saved: contact not found');
+            return null;
+        }
+        if (!array_key_exists('tagstr', $values)) {
+            $values['tagstr'] = '';
+        }
+        $values = user_meta_normalise($values);
+        if ($values === false) {
+            return null;
+        }
+        $values['cid'] = $cid;
+        $cols = array_keys($values);
+        crm_db_execute("
+            INSERT INTO `user_meta`
+            (`" . implode('`, `', $cols) . "`)
+            VALUES
+            (" . implode(', ', array_fill(0, count($cols), '?')) . ")
+        ", array_values($values));
+        $umid = crm_db_insert_id();
+        message_register('User Meta Data added');
+    }
+    return crm_get_one('user_meta', array('umid' => $umid));
+}
+
+/**
+ * Delete a meta-tag assignment.
+ * @param $user_meta The user meta data structure to delete, must have a 'umid' element.
  */
 function user_meta_delete ($user_meta) {
-    global $db_connect;
-    $esc_umid = mysqli_real_escape_string($db_connect, $user_meta['umid']);
-    $sql = "
+    if (empty($user_meta['umid'])) {
+        return;
+    }
+    $deleted = crm_db_execute("
         DELETE FROM `user_meta`
-        WHERE `umid`='$esc_umid'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    if (mysqli_affected_rows($db_connect) > 0) {
+        WHERE `umid`=?
+    ", array($user_meta['umid']));
+    if ($deleted > 0) {
         message_register('User Meta Data deleted.');
     }
 }
@@ -362,201 +395,127 @@ function user_meta_delete ($user_meta) {
 // Table data structures ///////////////////////////////////////////////////////
 
 /**
- * Return a table structure for a table of meta tag assignments.
- * displays the tag data all in one row ( a column each )
+ * Return a table with one row per contact and one column per meta-tag, ticked
+ * where the contact has that tag. Users without user_meta_edit see only their
+ * own row.
  * @param $opts The options to pass to user_meta_data().
  * @return The table structure.
  */
-function user_meta_cross_table ($opts) {
-    global $db_connect;
-    // Determine settings
-    $export = false;
-    foreach ($opts as $option => $value) {
-        switch ($option) {
-            case 'export':
-                $export = $value;
-                break;
-        }
-    }
-    // Get contact data
-    $data = user_meta_data($opts);
-    if (count($data) < 1) {
-        return array();
-    }
-    // Initialize table
+function user_meta_cross_table ($opts = array()) {
     $table = array(
-        "id" => ''
-        , "class" => ''
-        , "rows" => array()
-        , "columns" => array()
+        'id' => ''
+        , 'class' => ''
+        , 'rows' => array()
+        , 'columns' => array()
     );
-    $tableid = 0 ;
-    $uniq = array();
-    // determine max/total number of tags, as we'll use one column for each:
-    $sql = "
-        SELECT distinct tagstr
-        FROM user_meta
-        ORDER BY tagstr ASC
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    $count = mysqli_num_rows($res); // just one row.
+    if (!user_access('user_meta_view')) {
+        return $table;
+    }
+    if (!user_access('user_meta_edit')) {
+        $opts['cid'] = user_id();
+    }
+    $export = !empty($opts['export']);
+    $opts['join'] = array('contact');
+    $data = crm_get_data('user_meta', $opts);
+    if (empty($data)) {
+        return $table;
+    }
+    // One column per tag, and one row per contact
     $tags = array();
-    while ($row = mysqli_fetch_array($res, MYSQL_NUM)) {
-        $tags[] = $row[0];
-    }
-    // Add column headers
-    if (user_access('user_meta_view') || $opts['cid'] == user_id()) {
-        if (array_key_exists('join', $opts) && in_array('contact', $opts['join'])) {
-            $table['columns'][] = array("title"=>'Name', 'class'=>'', 'id'=>''); // column 1
-        }
-        for ($i = 0 ; $i < $count; $i++) {
-            $table['columns'][] = array("title"=>$tags[$i], 'class'=>'', 'id'=>''); // column 2 -> almost end
-        }
-    }
-    // Add ops column
-    if (!$export && (user_access('user_meta_edit'))) {
-        $table['columns'][] = array('title'=>'Ops','class'=>''); // last column.
-    }
-    // Add row data
+    $contacts = array();
     foreach ($data as $user_meta) {
-        // Add meta data
-        $row = array();
-        // user not already on screen, add them, and all details, and first tag.
-        if (!array_key_exists($user_meta['contact']['lastName'].$user_meta['contact']['firstName'], $uniq)) {
-            $uniq[$user_meta['contact']['lastName'].$user_meta['contact']['firstName']] = $tableid;
-            if (user_access('user_meta_view') || $opts['cid'] == user_id()) {
-                // Add cells
-                if (array_key_exists('join', $opts) && in_array('contact', $opts['join'])) {
-                    $row[] = theme('contact_name', $user_meta['cid'], true);
-                }
-                if (array_key_exists('join', $opts) && in_array('member', $opts['join'])) {
-                    // Construct membership info
-                    $member = $user_meta['member'];
-                    $plan = '';
-                    if (!empty($member)) {
-                        $recentMembership = end($member['membership']);
-                        if (!empty($recentMembership) && empty($recentMembership['end'])) {
-                            $plan = $recentMembership['plan']['name'];
-                        }
-                    }
-                }
-                // insert new tag in new row at a fixed offset.
-                for ($i = 1 ; $i < $count+1; $i++) {
-                    if ($table['columns'][$i]['title'] == $user_meta['tagstr']) {
-                        $row[$i] = '<input type="checkbox" name="'.$user_meta['tagstr'].'" value="1" checked="checked" disabled=true/>';
-                    } else {
-                        if (!array_key_exists($i, $row)) {
-                            $row[$i] = '';
-                        }
-                    }
-                }
-            }
-            if (!$export && (user_access('user_meta_edit') || user_access('user_meta_delete'))) {
-                // Construct ops array
-                $ops = array();
-                // Add edit op
-                if (user_access('user_meta_edit')) {
-                    $ops[] = '<a href=' . crm_url('contact&cid=' . $user_meta['cid'] . '#tab-meta-tags') . '>edit</a>';
-                }
-                // Add ops row
-                $row[] = join(' ', $ops);
-            }
-            $table['rows'][$tableid] = $row;
-            $tableid++;
-        } else {
-            // user already onscreen, just add additional tag for them ...
-            $previd = $uniq[$user_meta['contact']['lastName'].$user_meta['contact']['firstName']];
-            $row = $table['rows'][$previd];
-            // insert new tag to existing row:
-            for ($i = 2 ; $i < $count+2; $i++) {
-                if ($table['columns'][$i]['title'] == $user_meta['tagstr']) {
-                    $row[$i] = '<input type="checkbox" name="'.$user_meta['tagstr'].'" value="1" checked="checked" disabled=true/>';
-                }
-            }
-            $table['rows'][$previd] = $row;
+        $tags[$user_meta['tagstr']] = true;
+        if (!array_key_exists($user_meta['cid'], $contacts)) {
+            $contacts[$user_meta['cid']] = array(
+                'contact' => isset($user_meta['contact']) ? $user_meta['contact'] : array('cid' => $user_meta['cid'])
+                , 'tags' => array()
+            );
         }
+        $contacts[$user_meta['cid']]['tags'][$user_meta['tagstr']] = true;
+    }
+    $tags = array_keys($tags);
+    sort($tags);
+    uasort($contacts, function ($a, $b) {
+        return strcasecmp(contact_plain_name($a['contact']), contact_plain_name($b['contact']));
+    });
+    $show_ops = !$export && user_access('user_meta_edit');
+    $table['columns'][] = array('title' => 'Name', 'class' => '', 'id' => '');
+    foreach ($tags as $tag) {
+        $table['columns'][] = array('title' => crm_escape($tag), 'class' => '', 'id' => '');
+    }
+    if ($show_ops) {
+        $table['columns'][] = array('title' => 'Ops', 'class' => '');
+    }
+    foreach ($contacts as $cid => $entry) {
+        $row = array();
+        $row[] = $export ? contact_plain_name($entry['contact']) : theme('contact_name', $entry['contact'], true);
+        foreach ($tags as $tag) {
+            $has = array_key_exists($tag, $entry['tags']);
+            if ($export) {
+                $row[] = $has ? 'Yes' : '';
+            } else {
+                $row[] = $has ? '<input type="checkbox" value="1" checked="checked" disabled="disabled"/>' : '';
+            }
+        }
+        if ($show_ops) {
+            $row[] = '<a href="' . crm_escape(crm_url('contact&cid=' . (int)$cid . '&tab=meta-tags')) . '">edit</a>';
+        }
+        $table['rows'][] = $row;
     }
     return $table;
 }
 
 /**
- * Return a normal table structure for a table of meta assignments.
- * @param $opts The options to pass to user_meta_data().
+ * Return a table of meta-tag assignments.
+ * @param $opts The options to pass to user_meta_data(); 'cid' is normally the
+ *   contact whose meta-tags are listed.
  * @return The table structure.
  */
-function user_meta_table ($opts) {
-    // Determine settings
-    $export = false;
-    foreach ($opts as $option => $value) {
-        switch ($option) {
-            case 'export':
-                $export = $value;
-                break;
-        }
-    }
-    // Get contact data
-    $data = crm_get_data('user_meta', $opts);
-    if (count($data) < 1) {
-        return array();
-    }
-    // Initialize table
+function user_meta_table ($opts = array()) {
     $table = array(
-        "id" => ''
-        , "class" => ''
-        , "rows" => array()
-        , "columns" => array()
+        'id' => ''
+        , 'class' => ''
+        , 'rows' => array()
+        , 'columns' => array()
     );
-    // Add columns
-    if (user_access('user_meta_view') || $opts['cid'] == user_id()) {
-        if (array_key_exists('join', $opts) && in_array('contact', $opts['join'])) {
-            $table['columns'][] = array("title"=>'Name', 'class'=>'', 'id'=>'');
-        }
-        $table['columns'][] = array("title"=>'MetaTag', 'class'=>'', 'id'=>'');
-        $table['columns'][] = array("title"=>'Start', 'class'=>'', 'id'=>'');
-        $table['columns'][] = array("title"=>'End', 'class'=>'', 'id'=>'');
+    $cid = isset($opts['cid']) && !is_array($opts['cid']) ? $opts['cid'] : '';
+    if (!user_access('user_meta_edit') && !user_meta_user_can_view($cid)) {
+        return $table;
     }
-    // Add ops column
-    if (!$export && (user_access('user_meta_edit') || user_access('user_meta_delete'))) {
-        $table['columns'][] = array('title'=>'Ops','class'=>'');
+    $export = !empty($opts['export']);
+    $show_name = !empty($opts['join']) && in_array('contact', $opts['join']);
+    $data = crm_get_data('user_meta', $opts);
+    if (empty($data)) {
+        return $table;
     }
-    // Add rows
+    // Columns
+    $show_ops = !$export && (user_access('user_meta_edit') || user_access('user_meta_delete'));
+    if ($show_name) {
+        $table['columns'][] = array('title' => 'Name', 'class' => '', 'id' => '');
+    }
+    foreach (array('Meta-Tag', 'Since', 'Until') as $title) {
+        $table['columns'][] = array('title' => $title, 'class' => '', 'id' => '');
+    }
+    if ($show_ops) {
+        $table['columns'][] = array('title' => 'Ops', 'class' => '');
+    }
+    // Rows
     foreach ($data as $user_meta) {
-        // Add meta data
         $row = array();
-        if (user_access('user_meta_view') || $opts['cid'] == user_id()) {
-            // Add cells
-            if (array_key_exists('join', $opts) && in_array('contact', $opts['join'])) {
-                $row[] = theme('contact_name', $cid_to_contact[$user_meta['cid']], true);
-            }
-            if (array_key_exists('join', $opts) && in_array('member', $opts['join'])) {
-                // Construct membership info
-                $member = $user_meta['member'];
-                $plan = '';
-                if (!empty($member)) {
-                    $recentMembership = end($member['membership']);
-                    if (!empty($recentMembership) && empty($recentMembership['end'])) {
-                        $plan = $recentMembership['plan']['name'];
-                    }
-                }
-                $row[] = $plan;
-            }
-            $row[] = $user_meta['tagstr'];
-            $row[] = $user_meta['start'];
-            $row[] = $user_meta['end'];
+        if ($show_name) {
+            $row[] = theme('contact_name', isset($user_meta['contact']) ? $user_meta['contact'] : $user_meta['cid'], true);
         }
-        if (!$export && (user_access('user_meta_edit') || user_access('user_meta_delete'))) {
-            // Construct ops array
+        $row[] = crm_escape($user_meta['tagstr']);
+        $row[] = crm_escape($user_meta['start']);
+        $row[] = crm_escape($user_meta['end']);
+        if ($show_ops) {
             $ops = array();
-            // Add edit op
             if (user_access('user_meta_edit')) {
-                $ops[] = '<a href=' . crm_url('user_meta&umid=' . $user_meta['umid'] . '#tab-edit') . '>edit</a> ';
+                $ops[] = '<a href="' . crm_escape(crm_url('user_meta&umid=' . (int)$user_meta['umid'] . '#tab-edit')) . '">edit</a>';
             }
-            // Add delete op
             if (user_access('user_meta_delete')) {
-                $ops[] = '<a href=' . crm_url('delete&type=user_meta&id=' . $user_meta['umid']) . '>delete</a>';
+                $ops[] = '<a href="' . crm_escape(crm_url('delete&type=user_meta&id=' . (int)$user_meta['umid'])) . '">delete</a>';
             }
-            // Add ops row
             $row[] = join(' ', $ops);
         }
         $table['rows'][] = $row;
@@ -567,25 +526,27 @@ function user_meta_table ($opts) {
 // Autocomplete functions //////////////////////////////////////////////////////
 
 /**
- * Return a list of contacts matching a text fragment.
+ * Return the meta-tags already in use that match a text fragment.
  * @param $fragment
  */
 function meta_tag_autocomplete ($fragment) {
-    global $db_connect;
     $data = array();
-    $sql = "
-        SELECT DISTINCT(`tagstr`)
+    if (!user_access('user_meta_edit')) {
+        return $data;
+    }
+    $like = '%' . addcslashes(trim((string)$fragment), '\\%_') . '%';
+    $rows = crm_db_select("
+        SELECT DISTINCT `tagstr`
         FROM `user_meta`
-    ";
-    $userMeta = mysqli_query($db_connect, $sql);
-    if (!$userMeta) return $data;
-    $mysqlRow = mysqli_fetch_assoc($userMeta);
-    while (!empty($mysqlRow)) {
-        $row = array();
-        $row['value'] = $mysqlRow['tagstr'];
-        $row['label'] = $mysqlRow['tagstr'];
-        $data[] = $row;
-        $mysqlRow = mysqli_fetch_assoc($userMeta);
+        WHERE `tagstr` LIKE ?
+        ORDER BY `tagstr`
+        LIMIT 20
+    ", array($like));
+    foreach ($rows as $row) {
+        $data[] = array(
+            'value' => $row['tagstr']
+            , 'label' => $row['tagstr']
+        );
     }
     return $data;
 }
@@ -594,17 +555,15 @@ function meta_tag_autocomplete ($fragment) {
 
 /**
  * Return the form structure for the add meta assignment form.
- * @param The cid of the contact to add a meta assignment for.
+ * @param $cid The cid of the contact to add a meta assignment for.
  * @return The form structure.
  */
 function user_meta_add_form ($cid) {
-    // Ensure user is allowed to edit metas
     if (!user_access('user_meta_edit')) {
         error_register('User does not have permission: user_meta_edit');
         return null;
     }
-    // Create form structure
-    $form = array(
+    return array(
         'type' => 'form'
         , 'method' => 'post'
         , 'command' => 'user_meta_add'
@@ -618,9 +577,9 @@ function user_meta_add_form ($cid) {
                 , 'fields' => array(
                     array(
                         'type' => 'text'
-                        , 'label' => 'MetaTag'
+                        , 'label' => 'Meta-Tag'
                         , 'name' => 'tagstr'
-                        , 'value' => '[please enter a meaningful metatag here]'
+                        , 'value' => user_meta_tag_hint()
                         , 'suggestion' => 'meta_tag'
                         , 'defaultClear' => true
                     )
@@ -645,7 +604,6 @@ function user_meta_add_form ($cid) {
             )
         )
     );
-    return $form;
 }
 
 /**
@@ -654,39 +612,37 @@ function user_meta_add_form ($cid) {
  * @return The form structure.
  */
 function user_meta_edit_form ($umid) {
-    // Ensure user is allowed to edit meta
     if (!user_access('user_meta_edit')) {
         error_register('User does not have permission: user_meta_edit');
         return null;
     }
-    // Get meta data
-    $data = crm_get_data('user_meta', array('umid'=>$umid));
-    $user_meta = $data[0];
-    if (empty($user_meta) || count($user_meta) < 1) {
+    $user_meta = empty($umid) ? array() : crm_get_one('user_meta', array('umid' => $umid));
+    if (empty($user_meta)) {
         return array();
     }
-    // Get corresponding contact data
-    $data = contact_data(array('cid'=>$user_meta['cid']));
-    $contact = $data[0];
-    // Construct member name
-    $name = theme('contact_name', $contact, true);
-    // Create form structure
-    $form = array(
+    return array(
         'type' => 'form'
         , 'method' => 'post'
         , 'command' => 'user_meta_update'
         , 'hidden' => array(
-            'umid' => $umid
+            'umid' => $user_meta['umid']
         )
         , 'fields' => array(
             array(
                 'type' => 'fieldset'
-                , 'label' => 'Edit meta Info'
+                , 'label' => 'Edit Meta-Tag Assignment'
                 , 'fields' => array(
                     array(
                         'type' => 'readonly'
                         , 'label' => 'Name'
-                        , 'value' => $name
+                        , 'value' => theme('contact_name', $user_meta['cid'], true)
+                    )
+                    , array(
+                        'type' => 'text'
+                        , 'label' => 'Meta-Tag'
+                        , 'name' => 'tagstr'
+                        , 'value' => $user_meta['tagstr']
+                        , 'suggestion' => 'meta_tag'
                     )
                     , array(
                         'type' => 'text'
@@ -703,12 +659,6 @@ function user_meta_edit_form ($umid) {
                         , 'value' => $user_meta['end']
                     )
                     , array(
-                        'type' => 'text'
-                        , 'label' => 'Tag'
-                        , 'name' => 'tagstr'
-                        , 'value' => $user_meta['tagstr']
-                    )
-                    , array(
                         'type' => 'submit'
                         , 'value' => 'Update'
                     )
@@ -716,7 +666,6 @@ function user_meta_edit_form ($umid) {
             )
         )
     );
-    return $form;
 }
 
 /**
@@ -725,18 +674,18 @@ function user_meta_edit_form ($umid) {
  * @return The form structure.
  */
 function user_meta_delete_form ($umid) {
-    // Ensure user is allowed to delete metas
     if (!user_access('user_meta_delete')) {
         error_register('User does not have permission: user_meta_delete');
         return null;
     }
-    // Get meta data
-    $data = crm_get_data('user_meta',array('umid'=>$umid));
-    $user_meta = $data[0];
-    // Construct meta name
-    $user_meta_name = "meta:$user_meta[umid] tagstr:$user_meta[tagstr] $user_meta[start] -- $user_meta[end]";
-    // Create form structure
-    $form = array(
+    $user_meta = empty($umid) ? array() : crm_get_one('user_meta', array('umid' => $umid));
+    if (empty($user_meta)) {
+        return array();
+    }
+    $user_meta_name = crm_escape(contact_plain_name($user_meta['cid']) . ': ' . $user_meta['tagstr']
+        . (empty($user_meta['start']) ? '' : ", since $user_meta[start]")
+        . (empty($user_meta['end']) ? '' : ", until $user_meta[end]"));
+    return array(
         'type' => 'form'
         , 'method' => 'post'
         , 'command' => 'user_meta_delete'
@@ -746,11 +695,11 @@ function user_meta_delete_form ($umid) {
         , 'fields' => array(
             array(
                 'type' => 'fieldset'
-                , 'label' => 'Delete Meta'
+                , 'label' => 'Delete Meta-Tag Assignment'
                 , 'fields' => array(
                     array(
                         'type' => 'message'
-                        , 'value' => '<p>Are you sure you want to delete the meta assignment "' . $user_meta_name . '"? This cannot be undone.</p>'
+                        , 'value' => '<p>Are you sure you want to delete the meta-tag assignment "' . $user_meta_name . '"? This cannot be undone.</p>'
                     )
                     , array(
                         'type' => 'submit'
@@ -760,39 +709,27 @@ function user_meta_delete_form ($umid) {
             )
         )
     );
-    return $form;
 }
 
 // Request Handlers ////////////////////////////////////////////////////////////
-
-/**
- * Command handler.
- * @param $command The name of the command to handle.
- * @param &$url A reference to the url to be loaded after completion.
- * @param &$params An associative array of query parameters for &$url.
- */
-function user_meta_command ($command, &$url, &$params) {
-    switch ($command) {
-        case 'member_add':
-            $params['tab'] = 'user_metas';
-            break;
-    }
-}
 
 /**
  * Handle meta add request.
  * @return The url to display on completion.
  */
 function command_user_meta_add() {
-    global $esc_post;
-    // Verify permissions
+    $cid = isset($_POST['cid']) ? (int)$_POST['cid'] : 0;
     if (!user_access('user_meta_edit')) {
         error_register('Permission denied: user_meta_edit');
-        return crm_url('user_meta&umid=' . $esc_post['umid']);
+        return empty($cid) ? crm_url() : crm_url('contact&cid=' . $cid);
     }
-    // Save meta data
-    user_meta_save($_POST);
-    return crm_url('contact&cid=' . $_POST['cid'] . '&tab=metas');
+    user_meta_save(array(
+        'cid' => $cid
+        , 'tagstr' => isset($_POST['tagstr']) ? $_POST['tagstr'] : ''
+        , 'start' => isset($_POST['start']) ? $_POST['start'] : ''
+        , 'end' => isset($_POST['end']) ? $_POST['end'] : ''
+    ));
+    return empty($cid) ? crm_url('user_metas') : crm_url('contact&cid=' . $cid . '&tab=meta-tags');
 }
 
 /**
@@ -800,15 +737,21 @@ function command_user_meta_add() {
  * @return The url to display on completion.
  */
 function command_user_meta_update() {
-    global $esc_post;
-    // Verify permissions
+    $umid = isset($_POST['umid']) ? (int)$_POST['umid'] : 0;
     if (!user_access('user_meta_edit')) {
         error_register('Permission denied: user_meta_edit');
-        return crm_url('user_meta&umid=' . $_POST['umid']);
+        return crm_url('user_meta&umid=' . $umid);
     }
-    // Save meta data
-    user_meta_save($_POST);
-    return crm_url('user_meta&umid=' . $esc_post['umid'] . '&tab=edit');
+    if (empty($umid)) {
+        error_register('Meta-tag not found');
+        return crm_url('user_metas');
+    }
+    $values = array('umid' => $umid);
+    foreach (array_keys(user_meta_field_labels()) as $field) {
+        $values[$field] = isset($_POST[$field]) ? $_POST[$field] : '';
+    }
+    user_meta_save($values);
+    return crm_url('user_meta&umid=' . $umid . '&tab=edit');
 }
 
 /**
@@ -816,14 +759,18 @@ function command_user_meta_update() {
  * @return The url to display on completion.
  */
 function command_user_meta_delete() {
-    global $esc_post;
-    // Verify permissions
+    $umid = isset($_POST['umid']) ? (int)$_POST['umid'] : 0;
     if (!user_access('user_meta_delete')) {
         error_register('Permission denied: user_meta_delete');
-        return crm_url('user_meta&umid=' . $esc_post['umid']);
+        return crm_url('user_meta&umid=' . $umid);
     }
-    user_meta_delete($_POST);
-    return crm_url('members');
+    $user_meta = empty($umid) ? array() : crm_get_one('user_meta', array('umid' => $umid));
+    if (empty($user_meta)) {
+        error_register('Meta-tag not found');
+        return crm_url('user_metas');
+    }
+    user_meta_delete($user_meta);
+    return crm_url('contact&cid=' . (int)$user_meta['cid'] . '&tab=meta-tags');
 }
 
 // Pages ///////////////////////////////////////////////////////////////////////
@@ -848,42 +795,38 @@ function user_meta_page_list () {
 function user_meta_page (&$page_data, $page_name, $options) {
     switch ($page_name) {
         case 'contact':
-            // Capture member cid
-            $cid = $options['cid'];
-            if (empty($cid)) {
+            // Capture contact cid
+            $cid = isset($options['cid']) ? $options['cid'] : '';
+            if (empty($cid) || !user_meta_user_can_view($cid)) {
                 return;
             }
-            // Add metas tab
-            if ((user_access('user_meta_view') && $cid == user_id()) || user_access('user_meta_edit')) {
-                $user_metas = theme('table', crm_get_table('user_meta', array('cid' => $cid)));
-                if (user_access('user_meta_edit')) {
-                    $user_metas .= theme('form', crm_get_form('user_meta_add', $cid)); // this is where we put the "Add Meta-Tag Assignment" form on the page
-                }
-                page_add_content_bottom($page_data, $user_metas, 'Meta-Tags');
+            // Add meta-tags tab
+            $user_metas = theme('table', crm_get_table('user_meta', array('cid' => $cid)));
+            if (user_access('user_meta_edit')) {
+                $user_metas .= theme('form', crm_get_form('user_meta_add', $cid));
             }
+            page_add_content_bottom($page_data, $user_metas, 'Meta-Tags');
             break;
         case 'user_metas':
+            if (!user_access('user_meta_view')) {
+                return;
+            }
             // Set page title
             page_set_title($page_data, 'User Meta-Tags');
-            // Add view tab
-            if (user_access('user_meta_view')) {
-                // meta_cross_table ( displays tags across the screen, not down )
-                $user_metas = theme('table', crm_get_table('user_meta_cross', array('join'=>array('contact', 'member'), 'show_export'=>true)));
-                page_add_content_top($page_data, $user_metas, 'View');
-            }
+            // Add view tab, with tags across the screen rather than down
+            $user_metas = theme('table', crm_get_table('user_meta_cross', array('show_export' => true)));
+            page_add_content_top($page_data, $user_metas, 'View');
             break;
         case 'user_meta':
             // Capture meta id
-            $umid = $options['umid'];
-            if (empty($umid)) {
+            $umid = isset($options['umid']) ? $options['umid'] : '';
+            if (empty($umid) || !user_access('user_meta_edit')) {
                 return;
             }
             // Set page title
             page_set_title($page_data, user_meta_description($umid));
             // Add edit tab
-            if (user_access('user_meta_edit')) {
-                page_add_content_top($page_data, theme('form', crm_get_form('user_meta_edit', $umid)), 'Edit');
-            }
+            page_add_content_top($page_data, theme('form', crm_get_form('user_meta_edit', $umid)), 'Edit');
             break;
     }
 }

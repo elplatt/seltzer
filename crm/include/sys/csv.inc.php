@@ -26,9 +26,33 @@
  * @return The $content string will all line endings converted to "\n".
  */
 function csv_normalize ($content) {
+    $content = csv_to_utf8($content);
     $content = remove_utf8_bom($content);
     $content = str_replace("\r\n", "\n", $content);
     $content = str_replace("\r", "\n", $content);
+    return $content;
+}
+
+/**
+ * Convert csv content that is not valid UTF-8 from Windows-1252, the encoding
+ * Excel uses for "CSV (Comma delimited)" files on Windows.
+ * @param $content
+ * @return The content as UTF-8.
+ */
+function csv_to_utf8 ($content) {
+    $content = (string)$content;
+    if (preg_match('//u', $content)) {
+        return $content;
+    }
+    if (function_exists('mb_convert_encoding')) {
+        return mb_convert_encoding($content, 'UTF-8', 'Windows-1252');
+    }
+    if (function_exists('iconv')) {
+        $converted = iconv('Windows-1252', 'UTF-8//IGNORE', $content);
+        if ($converted !== false) {
+            return $converted;
+        }
+    }
     return $content;
 }
 

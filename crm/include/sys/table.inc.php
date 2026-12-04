@@ -63,9 +63,14 @@ function theme_table ($table_id, $opts = null) {
     $column_count = sizeof($table['columns']);
     $row_count = sizeof($table['rows']);
     // Generate url for export
-    $new_opts = $opts;
-    $new_opts['export'] = true;
-    $export = 'export-csv.php?name=' . $table_id . '&opts=' . urlencode(json_encode($new_opts));
+    $show_export = is_string($table_id) && is_array($opts) && !empty($opts['show_export']);
+    $export = '';
+    if ($show_export) {
+        $new_opts = $opts;
+        $new_opts['export'] = true;
+        $opts_json = json_encode($new_opts);
+        $export = crm_escape('export-csv.php?name=' . urlencode($table_id) . '&opts=' . urlencode($opts_json) . '&sig=' . table_export_signature($table_id, $opts_json));
+    }
     // Open table
     $output = "<table";
     if (!empty($table['id'])) {
@@ -93,7 +98,7 @@ function theme_table ($table_id, $opts = null) {
         $output .= '</th>';
     }
     $output .= "</tr>";
-    if ($opts['show_export']) {
+    if ($show_export) {
         $output .= '<tr class="subhead"><td colspan="' . $column_count . '">';
         $output .= $row_count . ' results, export: <a href="' . $export . '">csv</a>';
         $output .= "</td></tr>";
@@ -116,10 +121,10 @@ function theme_table ($table_id, $opts = null) {
         foreach ($row as $i => $cell) {
             $output .= '<td';
             if (!empty($table['columns'][$i]['id'])) {
-                $output .= ' id="' . $col['id'] . '"';
+                $output .= ' id="' . $table['columns'][$i]['id'] . '"';
             }
-            if (!empty($table['columns'][$i]['id'])) {
-                $output .= ' class="' . $col['class'] . '"';
+            if (!empty($table['columns'][$i]['class'])) {
+                $output .= ' class="' . $table['columns'][$i]['class'] . '"';
             }
             $output .= '>';
             $output .= $cell;
@@ -127,7 +132,7 @@ function theme_table ($table_id, $opts = null) {
         }
         $output .= '</tr>';
     }
-    if ($opts['show_export']) {
+    if ($show_export) {
         $output .= '<tr class="subhead"><td colspan="' . $column_count . '">';
         $output .= $row_count . ' results, export: <a href="' . $export . '">csv</a>';
         $output .= "</td></tr>";
@@ -135,6 +140,17 @@ function theme_table ($table_id, $opts = null) {
     $output .= "</tbody>";
     $output .= "</table>";
     return $output;
+}
+
+/**
+ * Sign an export link, so export-csv.php only runs exports that this site
+ * offered to this session.
+ * @param $table_id The table name.
+ * @param $opts_json The table options, JSON encoded.
+ * @return The signature.
+ */
+function table_export_signature ($table_id, $opts_json) {
+    return hash_hmac('sha256', $table_id . "\n" . $opts_json, crm_csrf_token());
 }
 
 /**
@@ -162,6 +178,7 @@ function theme_table_csv ($table_name, $opts = null) {
         return '';
     }
     // Loop through headers
+    $output = '';
     $cells = array();
     foreach ($table['columns'] as $col) {
         $cells[] = table_escape_csv($col['title']);
@@ -184,7 +201,14 @@ function theme_table_csv ($table_name, $opts = null) {
  * @return The escaped string.
  */
 function table_escape_csv ($cell) {
-    return '"' . str_replace('"', '\"', $cell) . '"';
+    // Cells hold HTML (escaped text, links); export the plain text
+    $text = html_entity_decode(strip_tags((string)$cell), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    // Stop spreadsheet apps treating user data as a formula
+    if ($text !== '' && strpos('=+-@', $text[0]) !== false) {
+        $text = "'" . $text;
+    }
+    // RFC 4180: quotes inside a field are doubled
+    return '"' . str_replace('"', '""', $text) . '"';
 }
 
 /**

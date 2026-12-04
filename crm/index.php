@@ -32,6 +32,12 @@ $get_command = array_key_exists('command', $_GET) ? $_GET['command'] : '';
 $command = !empty($post_command) ? $post_command : $get_command;
 
 if (!empty($command)) {
+    // Reject commands that don't carry this session's CSRF token
+    if (!crm_csrf_check($command)) {
+        error_register('Your session has expired or the form came from another site. Please try again.');
+        header('Location: ' . crm_url());
+        die();
+    }
     // Handle command and redirect
     header('Location: ' . command($command));
     die();
