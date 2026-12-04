@@ -168,7 +168,7 @@ function email_list_description ($lid) {
     $list = $data[0];
     // Construct description
     $description = 'Email List: ';
-    $description .= $list['list_name'];
+    $description .= crm_escape($list['list_name']);
     return $description;
 }
 
@@ -229,7 +229,7 @@ function email_list_data ($opts = array()) {
                 $terms = array();
                 foreach ($opts['cid'] as $cid) {
                     $esc_cid = mysqli_real_escape_string($db_connect, $cid);
-                    $terms[] = "'$cid'";
+                    $terms[] = "'$esc_cid'";
                 }
                 $sql .= "
                     AND `cid` IN (" . implode(', ', $terms) . ")
@@ -341,9 +341,10 @@ function email_list_save ($list) {
         ";
         $res = mysqli_query($db_connect, $sql);
         if (!$res) crm_error(mysqli_error($db_connect));
+        $esc_lid = mysqli_insert_id($db_connect);
         message_register('Email list created');
     }
-    return crm_get_one('email_list', array('lid'=>$esc_lid));
+    return crm_get_one('email_list', array('lid'=>$esc_lid, 'lists_only'=>true));
 }
 
 /**
@@ -451,7 +452,7 @@ function email_list_table ($opts) {
         , "columns" => array()
     );
     // Add columns
-    if (user_access('email_list_view') || $opts['cid'] == user_id()) {
+    if (user_access('email_list_view') || (isset($opts['cid']) && $opts['cid'] == user_id())) {
         if ($export) {
             $table['columns'][] = array("title"=>'lid', 'class'=>'', 'id'=>'');
         }
@@ -463,26 +464,29 @@ function email_list_table ($opts) {
     }
     // Add rows
     foreach ($data as $list) {
+        if (!user_access('email_list_view')) {
+            continue;
+        }
         // Add list data
         $row = array();
-        if (user_access('email_list_view') || $opts['cid'] == user_id()) {
+        if (user_access('email_list_view')) {
             // Add cells
             if ($export) {
-                $row[] = $list['lid'];
+                $row[] = crm_escape($list['lid']);
             }
             //fetch list_name here.
-            $row[] = $list['list_name'];
+            $row[] = crm_escape($list['list_name']);
         }
         if (!$export && (user_access('email_list_edit') || user_access('email_list_delete'))) {
             // Construct ops array
             $ops = array();
             // Add edit op
             if (user_access('email_list_edit')) {
-                $ops[] = '<a href=' . crm_url('email_list&lid=' . $list['lid'] . '#tab-edit') . '>edit</a> ';
+                $ops[] = '<a href="' . crm_escape(crm_url('email_list&lid=' . $list['lid'] . '#tab-edit')) . '">edit</a> ';
             }
             // Add delete op
             if (user_access('email_list_delete')) {
-                $ops[] = '<a href=' . crm_url('delete&type=email_list&id=' . $list['lid']) . '>delete</a>';
+                $ops[] = '<a href="' . crm_escape(crm_url('delete&type=email_list&id=' . $list['lid'])) . '">delete</a>';
             }
             // Add ops row
             $row[] = join(' ', $ops);
@@ -527,7 +531,7 @@ function email_list_subscriptions_table ($opts) {
         , "columns" => array()
     );
     // Add columns
-    if (user_access('email_list_view') || $opts['cid'] == user_id()) {
+    if (user_access('email_list_view') || (isset($opts['cid']) && $opts['cid'] == user_id())) {
         if ($export) {
             $table['columns'][] = array("title"=>'cid', 'class'=>'', 'id'=>'');
             $table['columns'][] = array("title"=>'lid', 'class'=>'', 'id'=>'');
@@ -540,20 +544,24 @@ function email_list_subscriptions_table ($opts) {
     }
     // Add rows
     foreach ($data as $subscription) {
+        // Skip rows the viewer may not see (they used to show as blank rows)
+        if (!user_access('email_list_view') && $subscription['cid'] != user_id()) {
+            continue;
+        }
         // Add list data
         $row = array();
-        if (user_access('email_list_view') || $opts['cid'] == user_id()) {
+        if (user_access('email_list_view') || $subscription['cid'] == user_id()) {
             // Add cells
             if ($export) {
-                $row[] = $subscription['cid'];
-                $row[] = $subscription['lid'];
+                $row[] = crm_escape($subscription['cid']);
+                $row[] = crm_escape($subscription['lid']);
             }
             $row[] = theme('contact_name', $cid_to_contact[$subscription['cid']], !$export);
-            $row[] = $subscription['email'];
+            $row[] = crm_escape($subscription['email']);
             if (user_access('email_list_view')) {
-                $row[] = '<a href=' . crm_url('email_list&lid=' . $subscription['lid'] . '#tab-edit') . '>' . $subscription['list_name'] . '</a> ';
+                $row[] = '<a href="' . crm_escape(crm_url('email_list&lid=' . $subscription['lid'] . '#tab-edit')) . '">' . crm_escape($subscription['list_name']) . '</a> ';
             } else {
-                $row[] = $subscription['list_name'];
+                $row[] = crm_escape($subscription['list_name']);
             }
         }
         if (!$export && (user_access('email_list_unsubscribe'))) {
@@ -561,7 +569,7 @@ function email_list_subscriptions_table ($opts) {
             $ops = array();
             // Add unsubscribe op
             if (user_access('email_list_unsubscribe')) {
-                $ops[] = '<a href=' . crm_url('email_list/unsubscribe&cid=' . $subscription['cid']) . '&lid=' . $subscription['lid']. '>unsubscribe</a>';
+                $ops[] = '<a href="' . crm_escape(crm_url('email_list/unsubscribe&cid=' . $subscription['cid'] . '&lid=' . $subscription['lid'])) . '">unsubscribe</a>';
             }
             // Add ops row
             $row[] = join(' ', $ops);
@@ -606,7 +614,7 @@ function email_list_subscribers_table ($opts) {
         , "columns" => array()
     );
     // Add columns
-    if (user_access('email_list_view') || $opts['cid'] == user_id()) {
+    if (user_access('email_list_view') || (isset($opts['cid']) && $opts['cid'] == user_id())) {
         if ($export) {
             $table['columns'][] = array("title"=>'cid', 'class'=>'', 'id'=>'');
             $table['columns'][] = array("title"=>'lid', 'class'=>'', 'id'=>'');
@@ -619,24 +627,28 @@ function email_list_subscribers_table ($opts) {
     }
     // Add rows
     foreach ($data as $subscription) {
+        // Skip rows the viewer may not see (they used to show as blank rows)
+        if (!user_access('email_list_view') && $subscription['cid'] != user_id()) {
+            continue;
+        }
         // Add list data
         $row = array();
-        if (user_access('email_list_view') || $opts['cid'] == user_id()) {
+        if (user_access('email_list_view') || $subscription['cid'] == user_id()) {
             // Add cells
             if ($export) {
-                $row[] = $subscription['cid'];
-                $row[] = $subscription['lid'];
+                $row[] = crm_escape($subscription['cid']);
+                $row[] = crm_escape($subscription['lid']);
             }
             $row[] = theme('contact_name', $cid_to_contact[$subscription['cid']], !$export);
-            $row[] = $subscription['email'];
-            $row[] = $subscription['list_name'];
+            $row[] = crm_escape($subscription['email']);
+            $row[] = crm_escape($subscription['list_name']);
         }
         if (!$export && (user_access('email_list_unsubscribe'))) {
             // Construct ops array
             $ops = array();
             // Add unsubscribe op
             if (user_access('email_list_unsubscribe')) {
-                $ops[] = '<a href=' . crm_url('email_list/unsubscribe&cid=' . $subscription['cid']) . '&lid=' . $subscription['lid']. '>unsubscribe</a>';
+                $ops[] = '<a href="' . crm_escape(crm_url('email_list/unsubscribe&cid=' . $subscription['cid'] . '&lid=' . $subscription['lid'])) . '">unsubscribe</a>';
             }
             // Add ops row
             $row[] = join(' ', $ops);
@@ -694,6 +706,9 @@ function email_list_subscribe_form ($cid) {
     }
     // Get contact data
     $contact_data = crm_get_data('contact', array('cid'=>$cid));
+    if (empty($contact_data)) {
+        return array();
+    }
     $contact = $contact_data[0];
     // Create form structure
     return array(
@@ -751,7 +766,7 @@ function email_list_unsubscribe_form ($subscription) {
     $data = crm_get_data('email_list', array('lid'=>$subscription['lid'], 'cid'=>$subscription['cid']));
     $subscription = $data[0];
     // Construct email list subscription name
-    $subscription_name = "email:" . $subscription['email'] . " from list:" . $subscription['list_name'];
+    $subscription_name = crm_escape("email:" . $subscription['email'] . " from list:" . $subscription['list_name']);
     // Create form structure
     $form = array(
         'type' => 'form'
@@ -886,7 +901,7 @@ function email_list_delete_form ($lid) {
     $data = crm_get_data('email_list', array('lid'=>$lid, 'lists_only'=>true));
     $list = $data[0];
     // Construct key name
-    $list_name = $list['list_name'];
+    $list_name = crm_escape($list['list_name']);
     // Create form structure
     $form = array(
         'type' => 'form'
@@ -922,19 +937,23 @@ function email_list_delete_form ($lid) {
  * @return The url to display on completion.
  */
 function command_email_list_subscribe () {
-    global $esc_post;
-    // Verify permissions
-    if (!user_access('email_list_subscribe')) {
+    $cid = isset($_POST['cid']) ? (int)$_POST['cid'] : 0;
+    // Verify permissions: own subscriptions, or staff who manage them
+    if (!user_access('email_list_subscribe') || ($cid != user_id() && !user_access('email_list_edit_subscription'))) {
         error_register('Permission denied: email_list_subscribe');
-        return crm_url('contact&cid=' . $esc_post['cid']);
+        return crm_url('contact&cid=' . $cid);
     }
-    //TODO: Qualify the email as a valid email.
-    if (/* email is valid */ true) {
-        email_list_subscribe($_POST);
-    } else {
+    $email = isset($_POST['email']) ? trim((string)$_POST['email']) : '';
+    if (filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
         error_register('Invalid email. Check email syntax.');
+        return crm_url('contact&cid=' . $cid);
     }
-    return crm_url('contact&cid=' . $esc_post['cid']);
+    email_list_subscribe(array(
+        'cid' => $cid
+        , 'lid' => isset($_POST['lid']) ? $_POST['lid'] : ''
+        , 'email' => $email
+    ));
+    return crm_url('contact&cid=' . $cid);
 }
 
 /**
@@ -942,14 +961,17 @@ function command_email_list_subscribe () {
  * @return The url to display on completion.
  */
 function command_email_list_unsubscribe () {
-    global $esc_post;
-    // Verify permissions
-    if (!user_access('email_list_unsubscribe')) {
+    $cid = isset($_POST['cid']) ? (int)$_POST['cid'] : 0;
+    // Verify permissions: own subscriptions, or staff who manage them
+    if (!user_access('email_list_unsubscribe') || ($cid != user_id() && !user_access('email_list_edit_subscription'))) {
         error_register('Permission denied: email_list_unsubscribe');
-        return crm_url('contact&cid=' . $esc_post['cid']);
+        return crm_url('contact&cid=' . $cid);
     }
-    email_list_unsubscribe($_POST);
-    return crm_url('contact&cid=' . $esc_post['cid'] . '#tab-emails');
+    email_list_unsubscribe(array(
+        'cid' => $cid
+        , 'lid' => isset($_POST['lid']) ? $_POST['lid'] : ''
+    ));
+    return crm_url('contact&cid=' . $cid . '#tab-emails');
 }
 
 /**
@@ -1004,7 +1026,7 @@ function email_list_page_list () {
     $pages = array();
         if (user_access('email_list_view')) {
         $pages[] = 'email_lists';
-        $pages[] = 'email_lists/unsubscribe';
+        $pages[] = 'email_list/unsubscribe';
     }
     return $pages;
 }
@@ -1018,11 +1040,14 @@ function email_list_page (&$page_data, $page_name, $options) {
     switch ($page_name) {
         case 'contact':
             // Capture contact id
-            $cid = $_GET['cid'];
+            $cid = isset($options['cid']) ? $options['cid'] : '';
             if (empty($cid)) {
                 return;
             }
             $contact_data = crm_get_data('contact', array('cid'=>$cid));
+            if (empty($contact_data)) {
+                return;
+            }
             $contact = $contact_data[0];
             // Add email lists tab
             if ((user_access('contact_view') && $cid == user_id()) || user_access('contact_edit')) {
@@ -1036,7 +1061,7 @@ function email_list_page (&$page_data, $page_name, $options) {
         case 'email_lists':
             page_set_title($page_data, 'Email Lists');
             if (user_access('email_list_view')) {
-                $email_lists = theme('table', 'email_list', array('join'=>array('contact', 'member'), 'show_export'=>false, 'lists_only'=>true));
+                $email_lists = theme('table', 'email_list', array('join'=>array('contact'), 'show_export'=>false, 'lists_only'=>true));
                 if (user_access('email_list_edit')) {
                     $email_lists .= theme('form', crm_get_form('email_list_create'));
                 }
@@ -1045,8 +1070,8 @@ function email_list_page (&$page_data, $page_name, $options) {
             break;
         case 'email_list/unsubscribe':
             // Capture contact id and lid
-            $cid = $_GET['cid'];
-            $lid = $_GET['lid'];
+            $cid = isset($options['cid']) ? $options['cid'] : '';
+            $lid = isset($options['lid']) ? $options['lid'] : '';
             if (empty($cid) || empty($lid)) {
                 return;
             }
@@ -1066,7 +1091,7 @@ function email_list_page (&$page_data, $page_name, $options) {
             // Add edit tab
             if (user_access('email_list_edit')) {
                 page_add_content_top($page_data, theme('form', crm_get_form('email_list_edit', $lid), 'Edit'));
-                page_add_content_top($page_data, theme('table', 'email_list_subscribers', array('join'=>array('contact', 'member'), 'show_export'=>false, 'lists_only'=>false, 'lid'=>$lid)));
+                page_add_content_top($page_data, theme('table', 'email_list_subscribers', array('join'=>array('contact'), 'show_export'=>false, 'lists_only'=>false, 'lid'=>$lid)));
             }
             break;
     }

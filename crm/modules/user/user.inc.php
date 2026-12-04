@@ -25,7 +25,7 @@
  * this number.
  */
 function user_revision () {
-    return 4;
+    return 5;
 }
 
 /**
@@ -35,7 +35,6 @@ function user_permissions () {
     return array(
         'user_add'
         , 'user_edit'
-        , 'user_delete'
         , 'user_role_edit'
         , 'user_permissions_edit'
     );
@@ -123,9 +122,9 @@ function user_install ($old_revision = 0) {
                 if (!$res) crm_error(mysqli_error($db_connect));
             }
             $default_perms = array(
-                'member' => array('report_view', 'contact_view')
-                , 'director' => array('module_upgrade', 'report_view', 'contact_view', 'contact_add', 'contact_edit', 'contact_delete', 'user_add', 'user_edit', 'user_delete', 'user_role_edit', 'user_permissions_edit')
-                , 'webAdmin' => array('module_upgrade', 'report_view', 'contact_view', 'contact_add', 'contact_edit', 'contact_delete', 'user_add', 'user_edit', 'user_delete', 'user_role_edit', 'user_permissions_edit')
+                'member' => array('contact_view')
+                , 'director' => array('module_upgrade', 'report_view', 'contact_view', 'contact_add', 'contact_edit', 'contact_delete', 'user_add', 'user_edit', 'user_role_edit', 'user_permissions_edit')
+                , 'webAdmin' => array('module_upgrade', 'report_view', 'contact_view', 'contact_add', 'contact_edit', 'contact_delete', 'user_add', 'user_edit', 'user_role_edit', 'user_permissions_edit')
             );
             foreach ($roles as $rid => $role) {
                 if (array_key_exists($role, $default_perms)) {
@@ -232,6 +231,17 @@ function user_install ($old_revision = 0) {
         if (!$res) crm_error(mysqli_error($db_connect));
         $sql = "
             ALTER TABLE `user_role` ENGINE=InnoDB, CONVERT TO CHARACTER SET utf8mb4;
+        ";
+        $res = mysqli_query($db_connect, $sql);
+        if (!$res) crm_error(mysqli_error($db_connect));
+    }
+    if ($old_revision < 5) {
+        // Room for password_hash() output; existing sha1 hashes keep working
+        // and are upgraded at next login
+        $sql = "
+            ALTER TABLE `user`
+                MODIFY `hash` varchar(255) NOT NULL DEFAULT ''
+            ;
         ";
         $res = mysqli_query($db_connect, $sql);
         if (!$res) crm_error(mysqli_error($db_connect));
@@ -400,9 +410,8 @@ function user_data_alter ($type, $data = array(), $opts = array()) {
             }
             // Add user structures to the contact structures
             foreach ($data as $i => $contact) {
-                $user = $cid_to_user[$contact['cid']];
-                if ($user) {
-                    $data[$i]['user'] = $user;
+                if (isset($cid_to_user[$contact['cid']])) {
+                    $data[$i]['user'] = $cid_to_user[$contact['cid']];
                 }
             }
             break;
@@ -602,7 +611,50 @@ function user_id () {
  * @param $cid The cid to set as the logged in user.
  */
 function user_login ($cid) {
+    // New session id on login so a session id planted before login is useless
+    session_regenerate_id(true);
     $_SESSION['userId'] = $cid;
+}
+
+/**
+ * Reduce text to the characters allowed in a generated username: lowercase
+ * ASCII letters and digits. Accented letters lose their accents where PHP's
+ * intl extension is available, and are dropped otherwise.
+ * @param $text The text.
+ * @return The reduced text.
+ */
+function user_username_ascii ($text) {
+    $text = (string)$text;
+    if (function_exists('transliterator_transliterate')) {
+        $ascii = transliterator_transliterate('Any-Latin; Latin-ASCII', $text);
+        if ($ascii !== false) {
+            $text = $ascii;
+        }
+    } else if (class_exists('Normalizer')) {
+        $decomposed = Normalizer::normalize($text, Normalizer::FORM_D);
+        if ($decomposed !== false) {
+            $text = (string)preg_replace('/\p{Mn}+/u', '', $decomposed);
+        }
+    }
+    return (string)preg_replace('/[^a-z0-9]/', '', strtolower($text));
+}
+
+/**
+ * Suggest an unused username made from a first initial and a last name.
+ * @param $first_name The first name.
+ * @param $last_name The last name.
+ * @return The username, or '' if no unused one was found.
+ */
+function user_suggest_username ($first_name, $last_name) {
+    $base = substr(user_username_ascii($first_name), 0, 1) . user_username_ascii($last_name);
+    $base = substr($base === '' ? 'user' : $base, 0, 28);
+    for ($n = 0; $n < 100; $n++) {
+        $test_username = ($n > 0) ? $base . $n : $base;
+        if (!crm_db_select("SELECT `cid` FROM `user` WHERE `username`=?", array($test_username))) {
+            return $test_username;
+        }
+    }
+    return '';
 }
 
 /**
@@ -611,12 +663,50 @@ function user_login ($cid) {
  * @param $user The user data structure.
  */
 function user_check_password($password, $user) {
-    if (!empty($user['hash'])) {
-        if (user_hash($password, $user['salt']) === $user['hash']) {
-            return true;
-        }
+    if (empty($user['hash'])) {
+        return false;
     }
-    return false;
+    if (user_hash_is_legacy($user['hash'])) {
+        return hash_equals($user['hash'], user_hash($password, $user['salt']));
+    }
+    return password_verify($password, $user['hash']);
+}
+
+/**
+ * @param $hash A stored password hash.
+ * @return true if the hash is an old salted sha1 hash.
+ */
+function user_hash_is_legacy ($hash) {
+    return strlen($hash) == 40 && ctype_xdigit($hash);
+}
+
+/**
+ * Hash a password for storage. Uses password_hash() once the user table has
+ * been upgraded to schema revision 5 (wider hash column); before that it
+ * falls back to the old salted sha1 so nothing is truncated.
+ * @param $password The plain-text password.
+ * @return array($hash, $salt).
+ */
+function user_password_hash ($password) {
+    if (module_get_schema_revision('user') >= 5) {
+        return array(password_hash($password, PASSWORD_DEFAULT), '');
+    }
+    $salt = user_salt();
+    return array(user_hash($password, $salt), $salt);
+}
+
+/**
+ * Set a user's password.
+ * @param $cid The user's cid.
+ * @param $password The plain-text password.
+ */
+function user_set_password ($cid, $password) {
+    list($hash, $salt) = user_password_hash($password);
+    crm_db_execute("
+        UPDATE `user`
+        SET `hash`=?, `salt`=?
+        WHERE `cid`=?
+    ", array($hash, $salt, $cid));
 }
 
 /**
@@ -680,11 +770,7 @@ function user_access ($permission) {
     }
     // Get list of the users roles and check each for the permission
     $data = user_data(array('cid'=>user_id()));
-    $access = in_array($permission, $data[0]['permissions']);
-    if (!$access) {
-        $role = crm_get_one('user_role', array('rid'=>1));
-        $access = in_array($permission, $role['permissions']);
-    }
+    $access = !empty($data) && in_array($permission, $data[0]['permissions']);
     $user_permission_cache[$permission] = $access;
     return $access;
 }
@@ -696,19 +782,22 @@ function user_access ($permission) {
  * @return true if the user is granted $permission.
  */
 function user_subject_access ($cid, $permission) {
-    global $user_permission_cache;
+    // Cache per subject: this must not share user_access()'s cache, which
+    // holds the logged-in user's permissions
+    static $subject_cache = array();
     // The admin user has access to everything
     if ($cid == 1) {
         return true;
     }
     // Check cache
-    if (array_key_exists($permission, $user_permission_cache)) {
-        return $user_permission_cache[$permission];
+    $key = $cid . ':' . $permission;
+    if (array_key_exists($key, $subject_cache)) {
+        return $subject_cache[$key];
     }
     // Get list of the users roles and check each for the permission
     $data = user_data(array('cid'=>$cid));
-    $access = in_array($permission, $data[0]['permissions']);
-    $user_permission_cache[$permission] = $access;
+    $access = !empty($data) && in_array($permission, $data[0]['permissions']);
+    $subject_cache[$key] = $access;
     return $access;
 }
 
@@ -718,37 +807,36 @@ function user_subject_access ($cid, $permission) {
  * @return A string containing a password reset url.
  */
 function user_reset_password_url ($username) {
-    global $db_connect;
     // Get user info
-    $esc_username = mysqli_real_escape_string($db_connect, $username);
-    $sql = "
-        SELECT * FROM `user`
+    $rows = crm_db_select("
+        SELECT `user`.`cid` FROM `user`
         INNER JOIN `contact` ON `user`.`cid`=`contact`.`cid`
-        WHERE `user`.`username`='$esc_username'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    $row = mysqli_fetch_assoc($res);
+        WHERE `user`.`username`=?
+    ", array($username));
     // Make sure user exists
-    if (empty($row)) {
+    if (empty($rows)) {
         error_register('No such username');
         return '';
     }
-    // Generate code
-    $code = sha1(uniqid(time()));
-    // Insert code into reminder table
-    $esc_cid = mysqli_real_escape_string($db_connect, $row['cid']);
-    $esc_code = mysqli_real_escape_string($db_connect, $code);
-    $sql = "
+    // Random code with its creation time, so it can expire (fits varchar(40))
+    $code = bin2hex(random_bytes(14)) . '.' . time();
+    crm_db_execute("
         REPLACE INTO `resetPassword`
         (`cid`, `code`)
         VALUES
-        ('$esc_cid', '$esc_code')
-    ";
-    $res = mysqli_query($db_connect, $sql);
+        (?, ?)
+    ", array($rows[0]['cid'], $code));
     // Generate reset url
-    $url = protocol_security() . '://' . get_host() . crm_url("reset-confirm&v=" . $code);
+    $url = protocol_security() . '://' . get_host() . crm_url("reset-confirm&v=" . urlencode($code));
     return $url;
+}
+
+/**
+ * @return How long a password reset code stays valid, in seconds.
+ */
+function user_reset_code_lifetime () {
+    // Long enough for a new user to act on their welcome email
+    return 7 * 24 * 60 * 60;
 }
 
 /**
@@ -757,34 +845,36 @@ function user_reset_password_url ($username) {
  * @return true if the specified reset code exists.
  */
 function user_check_reset_code ($code) {
-    global $db_connect;
-    // Query database for code
-    $esc_code = mysqli_real_escape_string($db_connect, $code);
-    $sql = "
-        SELECT *
+    return user_reset_code_cid($code) !== null;
+}
+
+/**
+ * @param $code A password reset code.
+ * @return The cid the code belongs to, or null if it is unknown or expired.
+ */
+function user_reset_code_cid ($code) {
+    $code = (string)$code;
+    $parts = explode('.', $code);
+    // Codes from before this change have no timestamp; treat them as expired
+    if (count($parts) != 2 || !ctype_digit($parts[1])) {
+        return null;
+    }
+    if (time() - (int)$parts[1] > user_reset_code_lifetime()) {
+        return null;
+    }
+    $rows = crm_db_select("
+        SELECT `cid`
         FROM `resetPassword`
-        WHERE `code`='$esc_code'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) { crm_error(mysqli_error($db_connect)); }
-    // Fetch first row
-    $row = mysqli_fetch_assoc($res);
-    // Return true if row is not empty
-    return (boolean)$row;
+        WHERE `code`=?
+    ", array($code));
+    return empty($rows) ? null : $rows[0]['cid'];
 }
 
 /**
  * @return a random password salt.
  */
 function user_salt () {
-    $chars = 'abcdefghijklmnopqrstuvwxyz01234567890!@#$%^&*()-_=+[]{}\\|`~;:"\',./<>?';
-    $char_count = strlen($chars);
-    $salt_length = 16;
-    $salt = '';
-    for ($i = 0; $i < 16; $i++) {
-        $salt .= $chars[rand(0, $char_count - 1)];
-    }
-    return $salt;
+    return bin2hex(random_bytes(8));
 }
 
 /**
@@ -798,6 +888,31 @@ function user_hash ($password, $salt) {
     return sha1($input);
 }
 
+/**
+ * Email a user a welcome message with a link to set their password.
+ * @param $cid The user's cid.
+ * @param $theme The theme hook that builds the email body, called with
+ *   ($cid, $confirm_url).
+ * @return true if an email was sent.
+ */
+function user_send_welcome ($cid, $theme) {
+    $rows = crm_db_select("
+        SELECT `user`.`cid`, `user`.`username`, `contact`.`email`
+        FROM `user`
+        INNER JOIN `contact` ON `contact`.`cid`=`user`.`cid`
+        WHERE `user`.`cid`=?
+    ", array($cid));
+    if (empty($rows)) {
+        return false;
+    }
+    $user = $rows[0];
+    $headers = email_headers();
+    $confirm_url = user_reset_password_url($user['username']);
+    $content = theme($theme, $user['cid'], $confirm_url);
+    mail($user['email'], email_header_encode("Welcome to " . get_org_name()), $content, $headers);
+    return true;
+}
+
 // Command Handlers ////////////////////////////////////////////////////////////
 
 /**
@@ -805,45 +920,24 @@ function user_hash ($password, $salt) {
  * @return the url to display when complete.
  */
 function command_login () {
-    global $esc_post;
-    //Check to see if there was an @ sign in the 'username'. This will signify that the user
-    //probably entered their email, and not their username.
-    if (strpos($_POST['username'], "@") === false){
-        //there is not an "@" in the 'username', so we will assume the user entered their username
-        $user_opts = array(
-            'filter' => array(
-                'username' => $_POST['username']
-            )
-        );
-        $users = user_data($user_opts);
-    } else {
-        //There was an "@" in the 'username',so we will assume the user entered their email address
-        $user_opts = array(
-            'filter' => array(
-                'email' => $_POST['username']
-            )
-        );
-        $users = user_data($user_opts);
-    }
-    // Check for user
-    if (sizeof($users) < 1) {
-        error_register('No user found');
+    $username = isset($_POST['username']) ? (string)$_POST['username'] : '';
+    $password = isset($_POST['password']) ? (string)$_POST['password'] : '';
+    // An "@" means the user probably entered their email, not their username
+    $field = (strpos($username, "@") === false) ? 'username' : 'email';
+    $users = user_data(array('filter' => array($field => $username)));
+    // Same message whether the user exists or not
+    if (sizeof($users) < 1 || !user_check_password($password, $users[0])) {
         error_register('Invalid username/password');
-        $next = crm_url('login');
-        return;
+        return crm_url('login');
     }
-    // Check password
     $user = $users[0];
-    $valid = user_check_password($_POST['password'], $user);
-    if ($valid) {
-        user_login($user['cid']);
-        $next = crm_url();
-    } else {
-        error_register('Invalid username/password');
-        $next = crm_url('login');
+    // Upgrade old sha1 hashes now that we know the password
+    if (user_hash_is_legacy($user['hash']) && module_get_schema_revision('user') >= 5) {
+        user_set_password($user['cid'], $password);
     }
+    user_login($user['cid']);
     // Redirect to index
-    return $next;
+    return crm_url();
 }
 
 /**
@@ -872,29 +966,26 @@ function command_logout () {
  * Respond to reset password request.
  */
 function command_reset_password () {
+    $name = isset($_POST['username']) ? (string)$_POST['username'] : '';
     // Send code to user by username
-    $user = crm_get_one('user', array('filter'=>array('username'=>$_POST['username'])));
+    $user = crm_get_one('user', array('filter'=>array('username'=>$name)));
     if (empty($user)) {
         // Try email instead
-        $user = crm_get_one('user', array('filter'=>array('email'=>$_POST['username'])));
+        $user = crm_get_one('user', array('filter'=>array('email'=>$name)));
     }
-    if (empty($user)) {
-        error_register('No such username/email.');
-        return crm_url();
+    if (!empty($user)) {
+        $contact = crm_get_one('contact', array('cid'=>$user['cid']));
+        $url = user_reset_password_url($user['username']);
+        if (!empty($url)) {
+            $to = $contact['email'];
+            $subject = "[" . title() . "] Reset Password";
+            $headers = email_headers();
+            $message = "To reset your password, visit the following url: $url";
+            mail($to, email_header_encode($subject), $message, $headers);
+        }
     }
-    $contact = crm_get_one('contact', array('cid'=>$user['cid']));
-    $url = user_reset_password_url($user['username']);
-    if (!empty($url)) {
-        $to = $contact['email'];
-        $subject = "[" . title() . "] Reset Password";
-        $from = get_email_from();
-        $headers = "From: $from\r\nContent-Type: text/html; charset=ISO-8859-1\r\n";
-        $headers .= "MIME-Version: 1.0\r\n";
-        $message = "To reset your password, visit the following url: $url";
-        $res = mail($to, $subject, $message, $headers);
-        // Notify user to check their email
-        message_register('Instructions for resetting your password have been sent to your e-mail.');
-    }
+    // Same message whether the account exists or not
+    message_register('If that username or email is registered, instructions for resetting the password have been sent to its e-mail address.');
     return crm_url();
 }
 
@@ -903,42 +994,25 @@ function command_reset_password () {
  * @return The url to display after the command is processed.
  */
 function command_reset_password_confirm () {
-    global $db_connect;
-    global $esc_post;
+    $code = isset($_POST['code']) ? (string)$_POST['code'] : '';
     // Check code
-    if (!user_check_reset_code($_POST['code'])) {
-        error_register('Invalid reset code');
-        return crm_url();
+    $cid = user_reset_code_cid($code);
+    if ($cid === null) {
+        error_register('Invalid or expired reset code');
+        return crm_url('reset');
     }
     // Check that passwords match
+    if (!isset($_POST['password']) || $_POST['password'] === '') {
+        error_register('Please enter a password');
+        return crm_url('reset-confirm&v=' . urlencode($code));
+    }
     if ($_POST['password'] != $_POST['confirm']) {
         error_register('Passwords do not match');
-        return crm_url();
+        return crm_url('reset-confirm&v=' . urlencode($code));
     }
-    // Get user id
-    $sql = "
-        SELECT *
-        FROM `resetPassword`
-        WHERE `code`='$esc_post[code]'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) { crm_error(mysqli_error($db_connect)); }
-    $row = mysqli_fetch_assoc($res);
-    $esc_cid = mysqli_real_escape_string($db_connect, $row['cid']);
-    // Calculate hash
-    $salt = user_salt();
-    $esc_hash = mysqli_real_escape_string($db_connect, user_hash($_POST['password'], $salt));
-    $esc_salt = mysqli_real_escape_string($db_connect, $salt);
-    // Update password
-    $sql = "
-        UPDATE `user`
-        SET `hash`='$esc_hash'
-        , `salt`='$esc_salt'
-        WHERE `cid`='$esc_cid'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) { crm_error(mysqli_error($db_connect)); }
-    // Notify user to check their email
+    // Update password, then make the code unusable
+    user_set_password($cid, $_POST['password']);
+    crm_db_execute("DELETE FROM `resetPassword` WHERE `cid`=?", array($cid));
     message_register('Your password has been reset, you may now log in');
     return crm_url('login');
 }
@@ -948,43 +1022,32 @@ function command_reset_password_confirm () {
  * @return The url to display after the command is processed.
  */
 function command_set_password () {
-    global $db_connect;
-    global $esc_post;
-    // Check permissions
-    if ((user_id() != $esc_post['cid']) && !user_access('user_edit')) {
+    $cid = isset($_POST['cid']) ? (int)$_POST['cid'] : 0;
+    $back = crm_url("contact&cid=$cid");
+    // Users may change their own password. Users with user_edit may change
+    // other users' passwords, except the admin account's.
+    $own = ($cid == user_id());
+    if (!$own && (!user_access('user_edit') || ($cid == 1 && user_id() != 1))) {
         error_register('Current user does not have permission: user_edit');
-        return crm_url("contact&cid=$esc_cid");
+        return $back;
     }
     // Check that passwords match
+    if (!isset($_POST['password']) || $_POST['password'] === '') {
+        error_register('Please enter a password');
+        return $back;
+    }
     if ($_POST['password'] != $_POST['confirm']) {
         error_register('Passwords do not match');
-        return crm_url("contact&cid=$esc_cid");
+        return $back;
     }
-    // Get user id
-    $sql = "
-        SELECT *
-        FROM `user`
-        WHERE `cid`='$esc_post[cid]'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) { crm_error(mysqli_error($db_connect)); }
-    $row = mysqli_fetch_assoc($res);
-    $esc_cid = mysqli_real_escape_string($db_connect, $row['cid']);
-    // Calculate hash
-    $salt = user_salt();
-    $esc_hash = mysqli_real_escape_string($db_connect, user_hash($_POST['password'], $salt));
-    $esc_salt = mysqli_real_escape_string($db_connect, $salt);
-    // Update password
-    $sql = "
-        UPDATE `user`
-        SET `hash`='$esc_hash'
-        , `salt`='$esc_salt'
-        WHERE `cid`='$esc_cid'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) { crm_error(mysqli_error($db_connect)); }
+    $rows = crm_db_select("SELECT `cid` FROM `user` WHERE `cid`=?", array($cid));
+    if (empty($rows)) {
+        error_register('No such user');
+        return $back;
+    }
+    user_set_password($cid, $_POST['password']);
     message_register("The user's password has been reset");
-    return crm_url("contact&cid=$esc_cid");
+    return $back;
 }
 
 /**
@@ -1040,45 +1103,54 @@ function command_user_permissions_update () {
 }
 
 /**
- * Handle user role update request.
+ * Handle user role update request. Only roles that change are touched: adding
+ * a role creates the user's row in that role's module (customer, driver...),
+ * removing one deletes it through the module, so other roles' details are kept.
  * @return The url to display on completion.
  */
 function command_user_role_update () {
-    global $db_connect;
-    global $esc_post;
     // Check permissions
     if (!user_access('user_edit')) {
         error_register('Current user does not have permission: user_edit');
         return crm_url('contacts');
     }
-    // Check permissions
     if (!user_access('user_role_edit')) {
         error_register('Current user does not have permission: user_role_edit');
         return crm_url('contacts');
     }
-    $roles = user_role_data();
-    // Delete all roles for specified user
-    $sql = "
-        DELETE FROM `user_role`
-        WHERE `cid`='$esc_post[cid]'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) { crm_error(mysqli_error($db_connect)); }
-    // Re-add each role
-    foreach ($roles as $role) {
-        if ($_POST[$role['name']]) {
-            $esc_rid = mysqli_real_escape_string($db_connect, $role['rid']);
-            $sql = "
-                INSERT INTO `user_role`
-                (`cid`, `rid`)
-                VALUES
-                ('$esc_post[cid]', '$esc_rid')
-            ";
-            $res = mysqli_query($db_connect, $sql);
-            if (!$res) { crm_error(mysqli_error($db_connect)); }
-        }
+    $cid = isset($_POST['cid']) ? (int)$_POST['cid'] : 0;
+    if (empty($cid) || !user_data(array('cid' => $cid))) {
+        error_register('User not found');
+        return crm_url('contacts');
     }
-    return crm_url("contact&cid=${_POST['cid']}&tab=roles");
+    $current = array();
+    foreach (crm_db_select("SELECT `rid` FROM `user_role` WHERE `cid`=?", array($cid)) as $row) {
+        $current[] = $row['rid'];
+    }
+    $changed = 0;
+    foreach (user_role_data() as $role) {
+        $want = !empty($_POST[$role['name']]);
+        $has = in_array($role['rid'], $current);
+        if ($want == $has) {
+            continue;
+        }
+        // Roles provided by a module keep a row in that module's table
+        $module_role = function_exists($role['name'] . '_data') && function_exists($role['name'] . '_delete');
+        if ($want) {
+            crm_db_execute("INSERT INTO `user_role` (`cid`, `rid`) VALUES (?, ?)", array($cid, $role['rid']));
+            if ($module_role) {
+                crm_db_execute("INSERT IGNORE INTO `" . $role['name'] . "` (`cid`) VALUES (?)", array($cid));
+            }
+        } else {
+            crm_db_execute("DELETE FROM `user_role` WHERE `cid`=? AND `rid`=?", array($cid, $role['rid']));
+            if ($module_role) {
+                call_user_func($role['name'] . '_delete', $cid);
+            }
+        }
+        $changed++;
+    }
+    message_register($changed ? 'Roles updated' : 'No role changes');
+    return crm_url('contact&cid=' . $cid . '&tab=roles');
 }
 
 // Forms ///////////////////////////////////////////////////////////////////////
@@ -1341,11 +1413,14 @@ function user_table ($opts) {
         )
         , 'rows' => array()
     );
+    // Only for users who manage accounts, or a user viewing their own
+    $own = !empty($opts['cid']) && !is_array($opts['cid']) && $opts['cid'] == user_id();
+    if (!$own && !user_access('user_edit')) {
+        return $table;
+    }
     $users = user_data($opts);
     foreach ($users as $user) {
-        $user_row = array();
-        $user_row[] = $user['username'];
-        $table['rows'][] = $user_row;
+        $table['rows'][] = array(crm_escape($user['username']));
     }
     return $table;
 }
@@ -1371,8 +1446,12 @@ function user_page (&$page_data, $page_name, $options) {
     switch ($page_name) {
         case 'contact':
             // Capture user id
-            $cid = $_GET['cid'];
+            $cid = isset($options['cid']) ? $options['cid'] : '';
             if (empty($cid)) {
+                return;
+            }
+            // Contacts added without a user account have no user tabs
+            if (!user_data(array('cid' => $cid))) {
                 return;
             }
             // Add view tab

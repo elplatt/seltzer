@@ -27,17 +27,28 @@ if (!$res) die(mysqli_error($db_connect));
 // Read and write text as UTF-8, matching the utf8mb4 tables, the pages and the emails
 mysqli_set_charset($db_connect, 'utf8mb4');
 
-// Connect to session
+// Connect to session, with a cookie that scripts can't read and that is only
+// sent over HTTPS when the site is served over HTTPS
+ini_set('session.use_strict_mode', '1');
+session_set_cookie_params(array(
+    'httponly' => true
+    , 'secure' => !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off'
+    , 'samesite' => 'Lax'
+));
 session_start();
 
 // Escape all http parameters
 $esc_get = array();
 foreach ($_GET as $k => $v) {
-    $esc_get[$k] = mysqli_real_escape_string($db_connect, $v);
+    if (is_scalar($v)) {
+        $esc_get[$k] = mysqli_real_escape_string($db_connect, $v);
+    }
 }
 $esc_post = array();
 foreach ($_POST as $k => $v) {
-    $esc_post[$k] = mysqli_real_escape_string($db_connect, $v);
+    if (is_scalar($v)) {
+        $esc_post[$k] = mysqli_real_escape_string($db_connect, $v);
+    }
 }
 
 // Initialize error array

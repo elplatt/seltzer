@@ -59,6 +59,10 @@ function crm_get_form () {
  * @return The modified $field structure.
  */
 function form_set_value ($field, $values) {
+    // Fields without a name (fieldsets, messages, buttons) have no value
+    if (!isset($field['name'])) {
+        return $field;
+    }
     // Set value if specified
     $name = $field['name'];
     if (isset($values[$name])) {
@@ -66,7 +70,7 @@ function form_set_value ($field, $values) {
     } else if (isset($field['value'])) {
         return $field;
     } else {
-        $field['value'] = $field['default'];
+        $field['value'] = isset($field['default']) ? $field['default'] : '';
     }
     return $field;
 }
@@ -96,13 +100,17 @@ function theme_form ($form) {
             $output .= ' enctype="' . $form['enctype'] . '"';
         }
         $output .= '>';
+        // Add CSRF token to forms that change data
+        if (strtolower($form['method']) == 'post') {
+            $output .= '<fieldset class="hidden"><input type="hidden" name="csrf_token" value="' . crm_escape(crm_csrf_token()) . '"/></fieldset>';
+        }
         // Add hidden values
         if (!empty($form['command'])) {
-            $output .= '<fieldset class="hidden"><input type="hidden" name="command" value="' . $form['command'] . '" /></fieldset>';
+            $output .= '<fieldset class="hidden"><input type="hidden" name="command" value="' . crm_escape($form['command']) . '" /></fieldset>';
         }
         if (array_key_exists('hidden', $form) && count($form['hidden']) > 0) {
             foreach ($form['hidden'] as $name => $value) {
-                $output .= '<fieldset class="hidden"><input type="hidden" name="' . $name . '" value="' . $value . '"/></fieldset>';
+                $output .= '<fieldset class="hidden"><input type="hidden" name="' . crm_escape($name) . '" value="' . crm_escape($value) . '"/></fieldset>';
             }
         }
         // Loop through each field and add output
@@ -228,7 +236,8 @@ function theme_form_readonly ($field) {
         $output .= '<span class="value">' . $field['value'] . '</span>';
     }
     if (!empty($field['name'])) {
-        $output .= '<input type="hidden" name="' . $field['name'] . '" value="' . $field['value'] . '"/>';
+        $value = isset($field['value']) ? $field['value'] : '';
+        $output .= '<input type="hidden" name="' . $field['name'] . '" value="' . crm_escape($value) . '"/>';
     }
     $output .= '</fieldset>';
     return $output;
@@ -270,25 +279,25 @@ function theme_form_text ($field) {
     }
     if (empty($field['autocomplete'])) {
         if (!empty($field['value'])) {
-            $output .= ' value="' . $field['value'] . '"';
+            $output .= ' value="' . crm_escape($field['value']) . '"';
             if (array_key_exists('defaultClear', $field) && $field['defaultClear'] == true) {
-                $output .= ' title="' . $field['value'] . '"';
+                $output .= ' title="' . crm_escape($field['value']) . '"';
             }
         }
     } else {
         if (!empty($field['description'])) {
-            $output .= ' value="' . $field['description'] . '"';
+            $output .= ' value="' . crm_escape($field['description']) . '"';
         }
     }
     $output .= '/>';
     if (array_key_exists('suggestion', $field)) {
-        $output .= '<span class="autocomplete" style="display:none;">' . $field['suggestion'] . '</span>';
+        $output .= '<span class="autocomplete hidden">' . $field['suggestion'] . '</span>';
     }
     if (array_key_exists('autocomplete', $field) && !empty($field['autocomplete'])) {
         $val = array_key_exists('value', $field) ? $field['value'] : '';
         $output .= '<input class="autocomplete-value" type="hidden" name="' . $field['name'] . '"';
-        $output .= ' value="' . $val . '"/>';
-        $output .= '<span class="autocomplete" style="display:none;">' . $field['autocomplete'] . '</span>';
+        $output .= ' value="' . crm_escape($val) . '"/>';
+        $output .= '<span class="autocomplete hidden">' . $field['autocomplete'] . '</span>';
     }
     $output .= '</fieldset>';
     return $output;
@@ -313,7 +322,7 @@ function theme_form_textarea ($field) {
         $output .= ' class="' . join(' ', $classes) . '"';
     }
     $output .= '>';
-    $output .= $field['value'];
+    $output .= crm_escape(isset($field['value']) ? $field['value'] : '');
     $output .= '</textarea>';
     $output .= '</fieldset>';
     return $output;
@@ -332,7 +341,7 @@ function theme_form_checkbox ($field) {
         $field['value'] = "1";
     }
     $output = '<fieldset class="form-row form-row-checkbox ' . $field['class'] . '">';
-    $output .= '<input type="checkbox" name="' . $field['name'] . '" value="' . $field['value'] . '"';
+    $output .= '<input type="checkbox" name="' . $field['name'] . '" value="' . crm_escape($field['value']) . '"';
     if (array_key_exists('checked', $field) && $field['checked']) {
         $output .= ' checked="checked"';
     }
@@ -395,7 +404,7 @@ function theme_form_select ($field) {
     }
     $output .= '<select name="' . $field['name'] . '">';
     foreach ($field['options'] as $key => $value) {
-        $output .= '<option value="' . $key . '"';
+        $output .= '<option value="' . crm_escape($key) . '"';
         if (array_key_exists('selected', $field) && $field['selected'] == $key) {
             $output .= ' selected="selected"';
         }
@@ -426,7 +435,7 @@ function theme_form_submit ($field) {
         $output .= ' name="' . $field['name'] .'"';
     }
     if (!empty($field['value'])) {
-        $output .= ' value="' . $field['value'] . '"';
+        $output .= ' value="' . crm_escape($field['value']) . '"';
     }
     $output .= '/>';
     $output .= '</fieldset>';

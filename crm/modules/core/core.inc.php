@@ -222,8 +222,9 @@ function command_global_options_update () {
         , 'address1', 'address2', 'address3', 'town_city', 'zipcode', 'theme'
     );
     foreach ($options as $option) {
-        $esc_option = mysqli_real_escape_string($db_connect, $option);
-        variable_set($esc_option, $esc_post[$esc_option]);
+        if (isset($_POST[$option])) {
+            variable_set($option, $_POST[$option]);
+        }
     }
     return crm_url('global_options');
 }

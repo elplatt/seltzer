@@ -105,12 +105,14 @@ function paypal_payment_install($old_revision = 0) {
 function paypal_payment_data_alter ($type, $data = array(), $opts = array()) {
     switch ($type) {
         case 'payment':
-            // Get paypal payments
+            // Get PayPal payments
             $pmtids = array();
             foreach ($data as $payment) { $pmtids[] = $payment['pmtid']; }
-            $opts = array('pmtid' => $pmtids);
-            $paypal_payment_map = crm_map(crm_get_data('paypal_payment', $opts), 'pmtid');
-            // Add paypal data to each payment data
+            if (empty($pmtids)) {
+                break;
+            }
+            $paypal_payment_map = crm_map(crm_get_data('paypal_payment', array('pmtid' => $pmtids)), 'pmtid');
+            // Add PayPal data to each payment data
             foreach ($data as $i => $payment) {
                 if (array_key_exists($payment['pmtid'], $paypal_payment_map)) {
                     $data[$i]['paypal'] = $paypal_payment_map[$payment['pmtid']];
@@ -121,10 +123,13 @@ function paypal_payment_data_alter ($type, $data = array(), $opts = array()) {
 }
 
 /**
- * Return data for one or more paypal payments.
+ * Return data for one or more PayPal payments.
+ * @param $opts An associative array of options, possible keys are:
+ *   'pmtid' A payment id, or an array of payment ids.
+ * @return An array with each element representing a single PayPal payment.
  */
 function paypal_payment_data ($opts = array()) {
-    global $db_connect;
+    $params = array();
     $sql = "
         SELECT `pmtid`, `email`
         FROM `payment_paypal`
@@ -132,68 +137,55 @@ function paypal_payment_data ($opts = array()) {
     ";
     if (isset($opts['pmtid'])) {
         if (is_array($opts['pmtid'])) {
-            $terms = array();
-            foreach ($opts['pmtid'] as $id) { $terms[] = mysqli_real_escape_string($db_connect, $id); }
+            if (empty($opts['pmtid'])) {
+                return array();
+            }
             $sql .= "
-                AND `pmtid` IN (" . join(',', $terms) . ")
+                AND `pmtid` IN (" . implode(',', array_fill(0, count($opts['pmtid']), '?')) . ")
             ";
+            foreach ($opts['pmtid'] as $id) {
+                $params[] = (string)$id;
+            }
         } else {
-            $esc_pmtid = mysqli_real_escape_string($db_connect, $opts['pmtid']);
             $sql .= "
-                AND `pmtid`='$esc_pmtid'
+                AND `pmtid`=?
             ";
+            $params[] = (string)$opts['pmtid'];
         }
     }
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    // Read from database and store in a structure
-    $paypal_payment_data = array();
-    while ($db_row = mysqli_fetch_assoc($res)) {
-        $paypal_payment_data[] = $db_row;
-    }
-    return $paypal_payment_data;
-};
+    return crm_db_select($sql, $params);
+}
 
 /**
- * Return data for one or more paypal contacts.
+ * Return data for one or more PayPal contacts.
  * @param $opts An associative array of options, possible keys are:
- *   'cid' If specified, returns all payments assigned to the contact with specified id;
- *   'filter' An array mapping filter names to filter values;
- * @return An array with each element representing a single payment.
+ *   'cid' If specified, returns the PayPal contacts linked to the contact with specified id;
+ *   'filter' An array mapping filter names ('cid' or 'email') to filter values;
+ * @return An array with each element representing a single PayPal contact.
  */
 function paypal_payment_contact_data ($opts = array()) {
-    global $db_connect;
+    $params = array();
     $sql = "
         SELECT `cid`, `email`
         FROM `contact_paypal`
         WHERE 1
     ";
-    if (isset($opts['filter'])) {
-        foreach ($opts['filter'] as $filter => $value) {
-            if ($filter === 'email') {
-                $esc_email = mysqli_real_escape_string($db_connect, $value);
-                $sql .= "
-                    AND `email`='$esc_email'
-                ";
-            }
+    $filter = (isset($opts['filter']) && is_array($opts['filter'])) ? $opts['filter'] : array();
+    if (isset($opts['cid'])) {
+        $filter['cid'] = $opts['cid'];
+    }
+    foreach ($filter as $name => $value) {
+        if ($name === 'cid' || $name === 'email') {
             $sql .= "
-                AND $filter='$value'
+                AND `$name`=?
             ";
+            $params[] = (string)$value;
         }
     }
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    $emails = array();
-    $row = mysqli_fetch_assoc($res);
-    while ($row) {
-        $email = array(
-            'cid' => $row['cid']
-            , 'email' => $row['email']
-        );
-        $emails[] = $email;
-        $row = mysqli_fetch_assoc($res);
-    }
-    return $emails;
+    $sql .= "
+        ORDER BY `email` ASC
+    ";
+    return crm_db_select($sql, $params);
 }
 
 // Contact & Payment addition, deletion, update ////////////////////////////////
@@ -206,7 +198,10 @@ function paypal_payment_contact_data ($opts = array()) {
 function paypal_payment_contact_api ($contact, $op) {
     switch ($op) {
         case 'create':
-            paypal_payment_contact_save($contact);
+            // Link the new contact's email, unless another contact has it
+            if (!empty($contact['email']) && !paypal_payment_contact_data(array('filter' => array('email' => $contact['email'])))) {
+                paypal_payment_contact_save(array('email' => $contact['email'], 'cid' => $contact['cid']));
+            }
             break;
         case 'update':
             // TODO
@@ -219,120 +214,114 @@ function paypal_payment_contact_api ($contact, $op) {
 }
 
 /**
- * Save a paypal contact. If the name is already in the database,
+ * Save an PayPal contact. If the email is already in the database,
  * the mapping is updated. When updating the mapping, any fields that are not
  * set are not modified.
+ * @param $contact An array with 'email' and 'cid' elements.
+ * @return true if the link was saved.
  */
 function paypal_payment_contact_save ($contact) {
-    global $db_connect;
-    $esc_email = mysqli_real_escape_string($db_connect, $contact['email']);
-    $esc_cid = mysqli_real_escape_string($db_connect, $contact['cid']);
-    // Check whether the paypal contact already exists in the database
-    $sql = "
-        SELECT *
+    $value = isset($contact['email']) ? trim((string)$contact['email']) : '';
+    if ($value === '') {
+        return false;
+    }
+    if (strlen($value) > 255) {
+        error_register('PayPal email must be 255 characters or fewer');
+        return false;
+    }
+    $has_cid = isset($contact['cid']) && $contact['cid'] !== '';
+    if ($has_cid && !crm_get_one('contact', array('cid' => $contact['cid']))) {
+        error_register('PayPal contact not saved: contact not found');
+        return false;
+    }
+    // Check whether the PayPal contact already exists in the database
+    $rows = crm_db_select("
+        SELECT `cid`
         FROM `contact_paypal`
-        WHERE `email` = '$esc_email'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    $row = mysqli_fetch_assoc($res);
-    if ($row) {
-        // Name is already in database, update if the cid is set
-        if (isset($contact['cid'])) {
-            $sql = "
+        WHERE `email`=?
+    ", array($value));
+    if (!empty($rows)) {
+        // Already in database, update if the cid is set
+        if ($has_cid) {
+            crm_db_execute("
                 UPDATE `contact_paypal`
-                SET `cid`='$esc_cid'
-                WHERE `email`='$esc_email'
-            ";
-            $res = mysqli_query($db_connect, $sql);
-            if (!$res) crm_error(mysqli_error($db_connect));
+                SET `cid`=?
+                WHERE `email`=?
+            ", array((string)$contact['cid'], $value));
         }
     } else {
-        // Name is not in database, insert new
-        if (!empty($esc_email)) {
-            $sql = "
-                INSERT INTO `contact_paypal`
-                (`email`, `cid`)
-                VALUES
-                ('$esc_email', '$esc_cid')
-            ";
-            $res = mysqli_query($db_connect, $sql);
-            if (!$res) crm_error(mysqli_error($db_connect));
-        }
+        // Not in database, insert new
+        crm_db_execute("
+            INSERT INTO `contact_paypal`
+            (`email`, `cid`)
+            VALUES
+            (?, ?)
+        ", array($value, $has_cid ? (string)$contact['cid'] : '0'));
     }
+    return true;
 }
 
 /**
- * Delete a paypal contact.
+ * Delete an PayPal contact.
  * @param $paypal_payment_contact The paypal_payment_contact data structure to delete, must have a 'cid' element.
  */
 function paypal_payment_contact_delete ($paypal_payment_contact) {
-    global $db_connect;
-    $esc_cid = mysqli_real_escape_string($db_connect, $paypal_payment_contact['cid']);
-    $sql = "
-        DELETE FROM `contact_paypal`
-        WHERE `cid`='$esc_cid'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    if (mysqli_affected_rows($db_connect) > 0) {
-        message_register('Deleted Paypal contact info for: ' . theme('contact_name', $esc_cid));
+    if (empty($paypal_payment_contact['cid'])) {
+        return;
     }
-    return crm_url('paypal-admin');
+    $name = theme('contact_name', $paypal_payment_contact['cid']);
+    $deleted = crm_db_execute("
+        DELETE FROM `contact_paypal`
+        WHERE `cid`=?
+    ", array((string)$paypal_payment_contact['cid']));
+    if ($deleted > 0) {
+        message_register("Deleted PayPal contact info for: " . $name);
+    }
 }
 
 /**
  * Update paypal_payment data when a payment is updated.
- * @param $contact The contact data array.
+ * @param $payment The payment data array.
  * @param $op The operation being performed.
  */
 function paypal_payment_payment_api ($payment, $op) {
-    global $db_connect;
-    if ($payment['method'] !== 'paypal') {
+    if (!isset($payment['method']) || $payment['method'] !== 'paypal') {
         return $payment;
     }
-    $email = $payment['email'];
-    $pmtid = $payment['pmtid'];
-    $credit_cid = $payment['credit_cid'];
-    $esc_email = mysqli_real_escape_string($db_connect, $email);
-    $esc_pmtid = mysqli_real_escape_string($db_connect, $pmtid);
-    // Create link between the paypal payment name and contact id
-    $paypal_contact = array();
-    if (isset($payment['email'])) {
-        $paypal_contact['email'] = $email;
-    }
-    if (isset($payment['credit_cid'])) {
-        $paypal_contact['cid'] = $credit_cid;
+    $pmtid = (string)$payment['pmtid'];
+    // The email is only changed when it is given
+    $has_value = isset($payment['email']) && trim((string)$payment['email']) !== '';
+    $value = $has_value ? trim((string)$payment['email']) : '';
+    // Create link between the PayPal email and contact id
+    $link = array('email' => $value);
+    if (!empty($payment['credit_cid'])) {
+        $link['cid'] = $payment['credit_cid'];
     }
     switch ($op) {
         case 'insert':
-            $sql = "
+            crm_db_execute("
                 INSERT INTO `payment_paypal`
                 (`pmtid`, `email`)
                 VALUES
-                ('$esc_pmtid', '$esc_email')
-            ";
-            $res = mysqli_query($db_connect, $sql);
-            if (!$res) crm_error(mysqli_error($db_connect));
-            paypal_payment_contact_save($paypal_contact);
+                (?, ?)
+            ", array($pmtid, $value));
+            paypal_payment_contact_save($link);
             break;
         case 'update':
-            $sql = "
-                UPDATE `payment_paypal`
-                SET `email` = '$esc_email'
-                WHERE `pmtid` = '$esc_pmtid'
-            ";
-            $res = mysqli_query($db_connect, $sql);
-            if (!$res) crm_error(mysqli_error($db_connect));
-            paypal_payment_contact_save($paypal_contact);
+            if ($has_value) {
+                crm_db_execute("
+                    UPDATE `payment_paypal`
+                    SET `email`=?
+                    WHERE `pmtid`=?
+                ", array($value, $pmtid));
+                paypal_payment_contact_save($link);
+            }
             break;
         case 'delete':
-            $sql = "
+            crm_db_execute("
                 DELETE FROM `payment_paypal`
-                WHERE `pmtid`='$esc_pmtid'
-            ";
-            $res = mysqli_query($db_connect, $sql);
-            if (!$res) crm_error(mysqli_error($db_connect));
+                WHERE `pmtid`=?
+            ", array($pmtid));
             break;
     }
     return $payment;
@@ -344,9 +333,17 @@ function paypal_payment_payment_api ($payment, $op) {
  * Generate payments contacts table.
  * @param $opts an array of options passed to the paypal_payment_contact_data function
  * @return a table (array) listing the contacts represented by all payments
- *   and their associated paypal email
+ *   and their associated PayPal email
  */
-function paypal_payment_contact_table ($opts) {
+function paypal_payment_contact_table ($opts = array()) {
+    // Check for permissions
+    if (!user_access('payment_view')) {
+        return array();
+    }
+    if (!is_array($opts)) {
+        $opts = array();
+    }
+    $export = !empty($opts['export']);
     $data = crm_get_data('paypal_payment_contact', $opts);
     // Initialize table
     $table = array(
@@ -355,44 +352,28 @@ function paypal_payment_contact_table ($opts) {
         , "rows" => array()
         , "columns" => array()
     );
-    // Check for permissions
-    if (!user_access('payment_view')) {
-        error_register('User does not have permission to view payments');
-        return;
-    }
     // Add columns
     $table['columns'][] = array("title"=>'Full Name');
-    $table['columns'][] = array("title"=>'Paypal Email');
+    $table['columns'][] = array("title"=>'PayPal Email');
     // Add ops column
-    if (!$export && (user_access('payment_edit') || user_access('payment_delete'))) {
+    $show_ops = !$export && user_access('payment_edit');
+    if ($show_ops) {
         $table['columns'][] = array('title'=>'Ops','class'=>'');
     }
     // Add rows
     foreach ($data as $union) {
         $row = array();
-        //first column is the full name associated with the union['cid']
-        $memberopts = array(
-            'cid' => $union['cid'],
-        );
-        $contact = crm_get_one('contact', array('cid'=>$union['cid']));
-        $contactName = '';
-        if (!empty($contact)) {
-            $contactName = theme('contact_name', $contact, true);
+        // First column is the full name associated with the union['cid']
+        $contact = empty($union['cid']) ? array() : crm_get_one('contact', array('cid'=>$union['cid']));
+        if (empty($contact)) {
+            $row[] = '';
+        } else {
+            $row[] = $export ? crm_escape(contact_plain_name($contact)) : theme('contact_name', $contact, true);
         }
-        $row[] = $contactName;
         // Second column is union['email']
-        $row[] = $union['email'];
-        if (!$export && (user_access('payment_edit') || user_access('payment_delete'))) {
-            // Construct ops array
-            $ops = array();
-            // Add edit op
-            // TODO
-            // Add delete op
-            if (user_access('payment_delete')) {
-                $ops[] = '<a href=' . crm_url('delete&type=paypal_payment_contact&id=' . $contact['cid']) . '>delete</a>';
-            }
-            // Add ops row
-            $row[] = join(' ', $ops);
+        $row[] = crm_escape($union['email']);
+        if ($show_ops) {
+            $row[] = empty($union['cid']) ? '' : '<a href="' . crm_escape(crm_url('delete&type=paypal_payment_contact&id=' . (int)$union['cid'])) . '">delete</a>';
         }
         // Save row array into the $table structure
         $table['rows'][] = $row;
@@ -412,13 +393,18 @@ function paypal_payment_page (&$page_data, $page_name, $options) {
             if (user_access('payment_edit')) {
                 $content = theme('paypal_payment_admin');
                 $content .= theme('form', crm_get_form('paypal_payment_import'));
-                page_add_content_top($page_data, $content, 'Paypal');
+                page_add_content_top($page_data, $content, 'PayPal');
             }
             break;
         case 'paypal-admin':
-            page_set_title($page_data, 'Administer Paypal Contacts');
-            page_add_content_top($page_data, theme('table', crm_get_table('paypal_payment_contact'), array('show_export'=>true)), 'View');
-            page_add_content_top($page_data, theme('form', crm_get_form('paypal_payment_contact_add')), 'Add');
+            if (!user_access('payment_view')) {
+                return;
+            }
+            page_set_title($page_data, 'Administer PayPal Contacts');
+            page_add_content_top($page_data, theme('table', crm_get_table('paypal_payment_contact', array('show_export'=>true))), 'View');
+            if (user_access('payment_edit')) {
+                page_add_content_top($page_data, theme('form', crm_get_form('paypal_payment_contact_add')), 'Add');
+            }
             break;
     }
 }
@@ -429,6 +415,9 @@ function paypal_payment_page (&$page_data, $page_name, $options) {
  * @return a paypal payments import form structure.
  */
 function paypal_payment_import_form () {
+    if (!user_access('payment_edit')) {
+        return null;
+    }
     return array(
         'type' => 'form'
         , 'method' => 'post'
@@ -466,7 +455,7 @@ function paypal_payment_import_form () {
 function paypal_payment_contact_add_form () {
     // Ensure user is allowed to edit paypal contacts
     if (!user_access('payment_edit')) {
-        return crm_url('paypal-admin');
+        return null;
     }
     // Create form structure
     $form = array(
@@ -487,7 +476,7 @@ function paypal_payment_contact_add_form () {
                         'type' => 'text'
                         , 'label' => "Member's Name"
                         , 'name' => 'cid'
-                        , 'autocomplete' => 'contact_name'
+                        , 'autocomplete' => 'payment_contact'
                     )
                     , array(
                         'type' => 'submit'
@@ -501,36 +490,42 @@ function paypal_payment_contact_add_form () {
 }
 
 /**
- * Return the delete paypal contact form structure.
- * @param $cid The cid of the paypal contact to delete.
+ * Return the delete PayPal contact form structure.
+ * @param $cid The cid of the PayPal contact to delete.
  * @return The form structure.
  */
 function paypal_payment_contact_delete_form ($cid) {
-    // Ensure user is allowed to delete paypal contacts
+    // Ensure user is allowed to delete PayPal contacts
     if (!user_access('payment_edit')) {
-        return crm_url('paypal-admin');
+        return null;
     }
-    // Get paypal contact data
-    $data = crm_get_data('paypal_payment_contact', array('filter'=>array('cid'=>$cid)));
-    $paypal_payment_contact = $data[0];
-    // Construct paypal contact name
-    $paypal_payment_contact_name = "paypal contact:$paypal_payment_contact[cid] email:$paypal_payment_contact[email]";
+    // Get PayPal contact data
+    $data = empty($cid) ? array() : crm_get_data('paypal_payment_contact', array('cid'=>$cid));
+    if (empty($data)) {
+        return null;
+    }
+    $values = array();
+    foreach ($data as $row) {
+        $values[] = $row['email'];
+    }
+    // Construct PayPal contact name
+    $name = crm_escape("PayPal contact:{$data[0]['cid']} email:" . implode(', ', $values));
     // Create form structure
     $form = array(
         'type' => 'form'
         , 'method' => 'post'
         , 'command' => 'paypal_payment_contact_delete'
         , 'hidden' => array(
-            'cid' => $paypal_payment_contact['cid']
+            'cid' => $data[0]['cid']
         )
         , 'fields' => array(
             array(
                 'type' => 'fieldset'
-                , 'label' => 'Delete Paypal Contact'
+                , 'label' => 'Delete PayPal Contact'
                 , 'fields' => array(
                     array(
                         'type' => 'message'
-                        , 'value' => '<p>Are you sure you want to delete the paypal contact "' . $paypal_payment_contact_name . '"? This cannot be undone.</p>'
+                        , 'value' => '<p>Are you sure you want to delete the PayPal contact "' . $name . '"? This cannot be undone.</p>'
                     )
                     , array(
                         'type' => 'submit'
@@ -552,13 +547,16 @@ function paypal_payment_contact_delete_form ($cid) {
 function paypal_payment_form_alter ($form, $form_id) {
     if ($form_id === 'payment_edit') {
         // Modify paypal payments only
+        if (empty($form['data']['payment'])) {
+            return $form;
+        }
         $payment = $form['data']['payment'];
         if ($payment['method'] !== 'paypal') {
             return $form;
         }
-        $paypal_payment = $payment['paypal'];
+        $paypal_payment = isset($payment['paypal']) ? $payment['paypal'] : array();
         if (empty($paypal_payment)) {
-            error_register("Payment type 'paypal' but no associated data for payment:$payment[pmtid].");
+            error_register("Payment type 'paypal' but no associated data for payment:" . (int)$payment['pmtid'] . ".");
             return $form;
         }
         // Loop through all fields in the form
@@ -577,7 +575,7 @@ function paypal_payment_form_alter ($form, $form_id) {
                 for ($j = 0; $j < count($fieldset['fields']); $j++) {
                     // Since the payment is generated by a module,
                     // users shouldn't be able to change the method
-                    if ($fieldset['fields'][$j]['name'] === 'method') {
+                    if (isset($fieldset['fields'][$j]['name']) && $fieldset['fields'][$j]['name'] === 'method') {
                         $form['fields'][$i]['fields'][$j]['options'] = array('paypal' => 'Paypal');
                         $form['fields'][$i]['fields'][$j]['value'] = 'paypal';
                     }
@@ -599,7 +597,7 @@ function command_paypal_payment_import () {
         error_register('User does not have permission: payment_edit');
         return crm_url('payments');
     }
-    if (!array_key_exists('payment-file', $_FILES)) {
+    if (!array_key_exists('payment-file', $_FILES) || empty($_FILES['payment-file']['tmp_name'])) {
         error_register('No payment file uploaded');
         return crm_url('payments&tab=import');
     }
@@ -607,21 +605,28 @@ function command_paypal_payment_import () {
     $data = csv_parse($csv);
     $count = 0;
     message_register("Processing " . count($data) . " row(s)");
+    $columns = array('Transaction ID', 'Gross', 'Date', 'Name', 'Item Title', 'From Email Address');
     foreach ($data as $row) {
+        // Columns missing from the file are blank
+        $row += array_fill_keys($columns, '');
         // Skip transactions that have already been imported
         $payment_opts = array(
             'filter' => array('confirmation' => $row['Transaction ID'])
         );
-        $data = payment_data($payment_opts);
-        if (count($data) > 0) {
-            message_register("Skipping previously imported payment: " . $row['Transaction ID']);
+        if (count(payment_data($payment_opts)) > 0) {
+            message_register("Skipping previously imported payment: " . crm_escape($row['Transaction ID']));
+            continue;
+        }
+        $time = strtotime($row['Date']);
+        if ($time === false) {
+            error_register("Skipping payment " . crm_escape($row['Transaction ID']) . ": unknown date " . crm_escape($row['Date']));
             continue;
         }
         // Parse value
         $value = payment_parse_currency($row['Gross']);
         // Create payment object
         $payment = array(
-            'date' => date('Y-m-d', strtotime($row['Date']))
+            'date' => date('Y-m-d', $time)
             , 'code' => $value['code']
             , 'value' => $value['value']
             , 'description' => $row['Name'] . ' Paypal Payment'
@@ -637,36 +642,55 @@ function command_paypal_payment_import () {
             $payment['credit_cid'] = $contact_data[0]['cid'];
         }
         // Save the payment
-        $payment = payment_save($payment);
-        $count++;
+        if (payment_save($payment)) {
+            $count++;
+        }
     }
     message_register("Successfully imported $count payment(s)");
     return crm_url('payments');
 }
 
 /**
- * Add a paypal contact.
+ * Add an PayPal contact.
  * @return The url to display on completion.
  */
 function command_paypal_payment_contact_add () {
-    paypal_payment_contact_save($_POST);
+    if (!user_access('payment_edit')) {
+        error_register('Permission denied: payment_edit');
+        return crm_url('paypal-admin');
+    }
+    $link = array(
+        'email' => isset($_POST['email']) ? $_POST['email'] : ''
+        , 'cid' => isset($_POST['cid']) ? (int)$_POST['cid'] : 0
+    );
+    if (trim((string)$link['email']) === '' || empty($link['cid'])) {
+        error_register('PayPal email and member are required');
+        return crm_url('paypal-admin&tab=add');
+    }
+    if (paypal_payment_contact_save($link)) {
+        message_register('PayPal contact saved');
+    }
     return crm_url('paypal-admin');
 }
 
 /**
- * Delete a paypal contact.
- * @param $paypal_payment_contact The paypal_payment_contact data structure to delete, must have a 'cid' element.
+ * Delete an PayPal contact.
+ * @return The url to display on completion.
  */
 function command_paypal_payment_contact_delete () {
-    paypal_payment_contact_delete($_POST);
+    if (!user_access('payment_edit')) {
+        error_register('Permission denied: payment_edit');
+        return crm_url('paypal-admin');
+    }
+    paypal_payment_contact_delete(array('cid' => isset($_POST['cid']) ? (int)$_POST['cid'] : 0));
     return crm_url('paypal-admin');
 }
 
 // Themes //////////////////////////////////////////////////////////////////////
 
 /**
- * Return themed html for paypal admin links.
+ * Return themed html for PayPal admin links.
  */
 function theme_paypal_payment_admin () {
-    return '<p><a href=' . crm_url('paypal-admin') . '>Administer</a></p>';
+    return '<p><a href="' . crm_escape(crm_url('paypal-admin')) . '">Administer</a></p>';
 }

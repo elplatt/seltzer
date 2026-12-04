@@ -111,10 +111,11 @@ function key_install($old_revision = 0) {
 /**
  * Generate a descriptive string for a single key.
  * @param $kid The kid of the key to describe.
- * @return The description string.
+ * @return The description string, escaped for html.
  */
 function key_description ($kid) {
     // Get key data
+    $data = array();
     if (user_access('key_view')) {
         $data = crm_get_data('key', array('kid' => $kid));
     }
@@ -124,8 +125,21 @@ function key_description ($kid) {
     $key = $data[0];
     // Construct description
     $description = 'Key ';
-    $description .= $key['serial'];
+    $description .= crm_escape($key['serial']);
     return $description;
+}
+
+/**
+ * @param $date A date string.
+ * @return true if $date is a real date in the format YYYY-MM-DD.
+ */
+function key_date_valid ($date) {
+    $date = (string)$date;
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
+        return false;
+    }
+    list($year, $month, $day) = array_map('intval', explode('-', $date));
+    return checkdate($month, $day, $year);
 }
 
 // DB to Object mapping ////////////////////////////////////////////////////////
@@ -140,7 +154,11 @@ function key_description ($kid) {
  * @return An array with each element representing a single key card assignment.
  */
 function key_data ($opts = array()) {
-    global $db_connect;
+    // An empty list of cids matches no keys
+    if (isset($opts['cid']) && is_array($opts['cid']) && empty($opts['cid'])) {
+        return array();
+    }
+    $params = array();
     // Query database
     $sql = "
         SELECT
@@ -154,29 +172,27 @@ function key_data ($opts = array()) {
         WHERE 1
     ";
     if (!empty($opts['kid'])) {
-        $esc_kid = mysqli_real_escape_string($db_connect, $opts['kid']);
         $sql .= "
-            AND `kid`='$esc_kid'
+            AND `kid`=?
         ";
+        $params[] = (string)$opts['kid'];
     }
     if (!empty($opts['cid'])) {
         if (is_array($opts['cid'])) {
-            $terms = array();
+            $sql .= "
+                AND `cid` IN (" . implode(',', array_fill(0, count($opts['cid']), '?')) . ")
+            ";
             foreach ($opts['cid'] as $cid) {
-                $esc_cid = mysqli_real_escape_string($db_connect, $cid);
-                $terms[] = "'$cid'";
+                $params[] = (string)$cid;
             }
-            $sql .= "
-                AND `cid` IN (" . implode(', ', $terms) . ")
-            ";
         } else {
-            $esc_cid = mysqli_real_escape_string($db_connect, $opts['cid']);
             $sql .= "
-                AND `cid`='$esc_cid'
+                AND `cid`=?
             ";
+            $params[] = (string)$opts['cid'];
         }
     }
-    if (!empty($opts['filter'])) {
+    if (!empty($opts['filter']) && is_array($opts['filter'])) {
         foreach ($opts['filter'] as $name => $param) {
             switch ($name) {
                 case 'active':
@@ -196,18 +212,8 @@ function key_data ($opts = array()) {
     $sql .= "
         ORDER BY `start`, `kid` ASC
     ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    // Store data
-    $keys = array();
-    $row = mysqli_fetch_assoc($res);
-    while (!empty($row)) {
-        // Contents of row are kid, cid, start, end, serial, slot
-        $keys[] = $row;
-        $row = mysqli_fetch_assoc($res);
-    }
-    // Return data
-    return $keys;
+    // Contents of each row are kid, cid, start, end, serial, slot
+    return crm_db_select($sql, $params);
 }
 
 /**
@@ -248,60 +254,89 @@ function key_data_alter ($type, $data = array(), $opts = array()) {
 }
 
 /**
+ * Check a key structure's values against the key table.
+ * @param $key The key structure.
+ * @return true if the key can be saved; otherwise registers an error and
+ *   returns false.
+ */
+function key_check ($key) {
+    if (strlen(trim((string)$key['serial'])) > 255) {
+        error_register('Key not saved: serial must be 255 characters or fewer');
+        return false;
+    }
+    if (!preg_match('/^\d{0,8}$/', trim((string)$key['slot'])) || (int)$key['slot'] > 16777215) {
+        error_register('Key not saved: slot must be a whole number');
+        return false;
+    }
+    foreach (array('start' => 'Start', 'end' => 'End') as $field => $label) {
+        if ($key[$field] !== null && !key_date_valid($key[$field])) {
+            error_register("Key not saved: $label must be a date in the format YYYY-MM-DD");
+            return false;
+        }
+    }
+    if ($key['start'] !== null && $key['end'] !== null && $key['end'] < $key['start']) {
+        error_register('Key not saved: End must not be before Start');
+        return false;
+    }
+    return true;
+}
+
+/**
  * Save a key structure. If $key has a 'kid' element, an existing key will
  * be updated, otherwise a new key will be created.
  * @param $key The key structure
- * @return The key structure with as it now exists in the database.
+ * @return The key structure with as it now exists in the database, or null
+ *   on failure.
  */
 function key_save ($key) {
-    global $db_connect;
-    // Escape values
-    $fields = array('kid', 'cid', 'serial', 'slot', 'start', 'end');
-    if (isset($key['kid'])) {
+    // Blank dates are stored as NULL
+    $values = array(
+        'serial' => isset($key['serial']) ? trim((string)$key['serial']) : ''
+        , 'slot' => isset($key['slot']) ? trim((string)$key['slot']) : ''
+        , 'start' => (isset($key['start']) && trim((string)$key['start']) !== '') ? trim((string)$key['start']) : null
+        , 'end' => (isset($key['end']) && trim((string)$key['end']) !== '') ? trim((string)$key['end']) : null
+    );
+    if (!key_check($values)) {
+        return null;
+    }
+    $values['slot'] = (string)(int)$values['slot'];
+    if (!empty($key['kid'])) {
         // Update existing key
-        $esc_kid = mysqli_real_escape_string($db_connect, $key['kid']);
-        $clauses = array();
-        foreach ($fields as $k) {
-            if ($k == 'end' && empty($key[$k])) {
-                continue;
-            }
-            if (isset($key[$k]) && $k != 'kid') {
-                $clauses[] = "`$k`='" . mysqli_real_escape_string($db_connect, $key[$k]) . "' ";
-            }
+        $existing = crm_get_one('key', array('kid' => $key['kid']));
+        if (empty($existing)) {
+            error_register('Key not found');
+            return null;
         }
-        $sql = "
+        $clauses = array();
+        foreach (array_keys($values) as $col) {
+            $clauses[] = "`$col`=?";
+        }
+        $params = array_values($values);
+        $params[] = (string)$key['kid'];
+        crm_db_execute("
             UPDATE `key`
             SET " . implode(', ', $clauses) . "
-            WHERE `kid`='$esc_kid'
-        ";
-        $res = mysqli_query($db_connect, $sql);
-        if (!$res) crm_error(mysqli_error($db_connect));
+            WHERE `kid`=?
+        ", $params);
+        $kid = $key['kid'];
         message_register('Key updated');
     } else {
-        // Insert new key
-        $cols = array();
-        $values = array();
-        foreach ($fields as $k) {
-            if (isset($key[$k])) {
-                if ($k == 'end' && empty($key[$k])) {
-                    continue;
-                }
-                $cols[] = "`$k`";
-                $values[] = "'" . mysqli_real_escape_string($db_connect, $key[$k]) . "'";
-            }
+        // Insert new key for an existing contact
+        if (empty($key['cid']) || !crm_get_one('contact', array('cid' => $key['cid']))) {
+            error_register('Key not saved: contact not found');
+            return null;
         }
-        $sql = "
+        $values = array('cid' => (string)$key['cid']) + $values;
+        crm_db_execute("
             INSERT INTO `key`
-            (" . implode(', ', $cols) . ")
+            (`" . implode('`, `', array_keys($values)) . "`)
             VALUES
-            (" . implode(', ', $values) . ")
-        ";
-        $res = mysqli_query($db_connect, $sql);
-        if (!$res) crm_error(mysqli_error($db_connect));
-        $esc_kid = mysqli_insert_id($db_connect);
+            (?" . str_repeat(', ?', count($values) - 1) . ")
+        ", array_values($values));
+        $kid = crm_db_insert_id();
         message_register('Key added');
     }
-    return crm_get_one('key', array('kid'=>$esc_kid));
+    return crm_get_one('key', array('kid'=>$kid));
 }
 
 /**
@@ -309,15 +344,14 @@ function key_save ($key) {
  * @param $key The key data structure to delete, must have a 'kid' element.
  */
 function key_delete ($key) {
-    global $db_connect;
-    $esc_kid = mysqli_real_escape_string($db_connect, $key['kid']);
-    $sql = "
+    if (empty($key['kid'])) {
+        return;
+    }
+    $deleted = crm_db_execute("
         DELETE FROM `key`
-        WHERE `kid`='$esc_kid'
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) crm_error(mysqli_error($db_connect));
-    if (mysqli_affected_rows($db_connect) > 0) {
+        WHERE `kid`=?
+    ", array((string)$key['kid']));
+    if ($deleted > 0) {
         message_register('Key deleted.');
     }
 }
@@ -329,23 +363,26 @@ function key_delete ($key) {
  * @param $opts The options to pass to key_data().
  * @return The table structure.
  */
-function key_table ($opts) {
-    // Determine settings
-    $export = false;
-    foreach ($opts as $option => $value) {
-        switch ($option) {
-            case 'export':
-                $export = $value;
-                break;
-        }
+function key_table ($opts = array()) {
+    if (!is_array($opts)) {
+        $opts = array();
     }
+    // Users who cannot view keys only see their own
+    if (!user_access('key_view')) {
+        if (!user_id()) {
+            return array();
+        }
+        $opts['cid'] = user_id();
+    }
+    // Determine settings
+    $export = !empty($opts['export']);
     // Get key data
     $data = crm_get_data('key', $opts);
     if (count($data) < 1) {
         return array();
     }
     // Get contact info
-    $contact_opts = array();
+    $contact_opts = array('cid' => array());
     foreach ($data as $row) {
         $contact_opts['cid'][] = $row['cid'];
     }
@@ -359,45 +396,42 @@ function key_table ($opts) {
         , "columns" => array()
     );
     // Add columns
-    if (user_access('key_view') || $opts['cid'] == user_id()) {
-        if ($export) {
-            $table['columns'][] = array("title"=>'cid', 'class'=>'', 'id'=>'');
-        }
-        $table['columns'][] = array("title"=>'Name', 'class'=>'', 'id'=>'');
-        $table['columns'][] = array("title"=>'Serial', 'class'=>'', 'id'=>'');
-        $table['columns'][] = array("title"=>'Slot', 'class'=>'', 'id'=>'');
-        $table['columns'][] = array("title"=>'Start', 'class'=>'', 'id'=>'');
-        $table['columns'][] = array("title"=>'End', 'class'=>'', 'id'=>'');
+    if ($export) {
+        $table['columns'][] = array("title"=>'cid', 'class'=>'', 'id'=>'');
     }
+    $table['columns'][] = array("title"=>'Name', 'class'=>'', 'id'=>'');
+    $table['columns'][] = array("title"=>'Serial', 'class'=>'', 'id'=>'');
+    $table['columns'][] = array("title"=>'Slot', 'class'=>'', 'id'=>'');
+    $table['columns'][] = array("title"=>'Start', 'class'=>'', 'id'=>'');
+    $table['columns'][] = array("title"=>'End', 'class'=>'', 'id'=>'');
     // Add ops column
-    if (!$export && (user_access('key_edit') || user_access('key_delete'))) {
+    $show_ops = !$export && (user_access('key_edit') || user_access('key_delete'));
+    if ($show_ops) {
         $table['columns'][] = array('title'=>'Ops','class'=>'');
     }
     // Add rows
     foreach ($data as $key) {
         // Add key data
         $row = array();
-        if (user_access('key_view') || $opts['cid'] == user_id()) {
-            // Add cells
-            if ($export) {
-                $row[] = $key['cid'];
-            }
-            $row[] = theme('contact_name', $cid_to_contact[$key['cid']], !$export);
-            $row[] = $key['serial'];
-            $row[] = $key['slot'];
-            $row[] = $key['start'];
-            $row[] = $key['end'];
+        if ($export) {
+            $row[] = crm_escape($key['cid']);
         }
-        if (!$export && (user_access('key_edit') || user_access('key_delete'))) {
+        $contact = isset($cid_to_contact[$key['cid']]) ? $cid_to_contact[$key['cid']] : array('cid' => $key['cid']);
+        $row[] = theme('contact_name', $contact, !$export);
+        $row[] = crm_escape($key['serial']);
+        $row[] = crm_escape($key['slot']);
+        $row[] = crm_escape($key['start']);
+        $row[] = crm_escape($key['end']);
+        if ($show_ops) {
             // Construct ops array
             $ops = array();
             // Add edit op
             if (user_access('key_edit')) {
-                $ops[] = '<a href=' . crm_url('key&kid=' . $key['kid'] . '#tab-edit') . '>edit</a>';
+                $ops[] = '<a href="' . crm_escape(crm_url('key&kid=' . $key['kid'] . '&tab=edit')) . '">edit</a>';
             }
             // Add delete op
             if (user_access('key_delete')) {
-                $ops[] = '<a href=' . crm_url('delete&type=key&id=' . $key['kid']) . '>delete</a>';
+                $ops[] = '<a href="' . crm_escape(crm_url('delete&type=key&id=' . $key['kid'])) . '">delete</a>';
             }
             // Add ops row
             $row[] = join(' ', $ops);
@@ -417,7 +451,6 @@ function key_table ($opts) {
 function key_add_form ($cid) {
     // Ensure user is allowed to edit keys
     if (!user_access('key_edit')) {
-        error_register('User does not have permission: key_edit');
         return null;
     }
     // Create form structure
@@ -475,19 +508,14 @@ function key_add_form ($cid) {
 function key_edit_form ($kid) {
     // Ensure user is allowed to edit keys
     if (!user_access('key_edit')) {
-        error_register('User does not have permission: key_edit');
         return null;
     }
     // Get key data
     $data = crm_get_data('key', array('kid'=>$kid));
-    $key = $data[0];
-    if (empty($key) || count($key) < 1) {
-        return array();
+    if (empty($kid) || empty($data)) {
+        return null;
     }
-    // Get corresponding contact data
-    $contact = crm_get_one('contact', array('cid'=>$key['cid']));
-    // Construct member name
-    $name = theme('contact_name', $contact, true);
+    $key = $data[0];
     // Create form structure
     $form = array(
         'type' => 'form'
@@ -504,7 +532,7 @@ function key_edit_form ($kid) {
                     array(
                         'type' => 'readonly'
                         , 'label' => 'Name'
-                        , 'value' => $name
+                        , 'value' => contact_plain_name($key['cid'])
                     )
                     , array(
                         'type' => 'text'
@@ -551,14 +579,16 @@ function key_edit_form ($kid) {
 function key_delete_form ($kid) {
     // Ensure user is allowed to delete keys
     if (!user_access('key_delete')) {
-        error_register('User does not have permission: key_delete');
         return null;
     }
     // Get key data
     $data = crm_get_data('key', array('kid'=>$kid));
+    if (empty($kid) || empty($data)) {
+        return null;
+    }
     $key = $data[0];
     // Construct key name
-    $key_name = "key:$key[kid] serial:$key[serial] slot:$key[slot] $key[start] -- $key[end]";
+    $key_name = crm_escape("key:{$key['kid']} serial:{$key['serial']} slot:{$key['slot']} {$key['start']} -- {$key['end']}");
     // Create form structure
     $form = array(
         'type' => 'form'
@@ -608,14 +638,20 @@ function key_command ($command, &$url, &$params) {
  * @return The url to display on completion.
  */
 function command_key_add() {
-    global $esc_post;
+    $cid = isset($_POST['cid']) ? (int)$_POST['cid'] : 0;
     // Verify permissions
     if (!user_access('key_edit')) {
         error_register('Permission denied: key_edit');
-        return crm_url('key&kid=' . $_POST['kid']);
+        return crm_url("contact&cid=$cid");
     }
-    key_save($_POST);
-    return crm_url('contact&cid=' . $_POST['cid'] . '&tab=keys');
+    key_save(array(
+        'cid' => $cid
+        , 'serial' => isset($_POST['serial']) ? $_POST['serial'] : ''
+        , 'slot' => isset($_POST['slot']) ? $_POST['slot'] : ''
+        , 'start' => isset($_POST['start']) ? $_POST['start'] : ''
+        , 'end' => isset($_POST['end']) ? $_POST['end'] : ''
+    ));
+    return crm_url("contact&cid=$cid&tab=keys");
 }
 
 /**
@@ -623,15 +659,21 @@ function command_key_add() {
  * @return The url to display on completion.
  */
 function command_key_edit() {
-    global $esc_post;
+    $kid = isset($_POST['kid']) ? (int)$_POST['kid'] : 0;
     // Verify permissions
     if (!user_access('key_edit')) {
         error_register('Permission denied: key_edit');
-        return crm_url('key&kid=' . $_POST['kid']);
+        return crm_url("key&kid=$kid");
     }
     // Save key
-    key_save($_POST);
-    return crm_url('key&kid=' . $_POST['kid'] . '&tab=edit');
+    key_save(array(
+        'kid' => $kid
+        , 'serial' => isset($_POST['serial']) ? $_POST['serial'] : ''
+        , 'slot' => isset($_POST['slot']) ? $_POST['slot'] : ''
+        , 'start' => isset($_POST['start']) ? $_POST['start'] : ''
+        , 'end' => isset($_POST['end']) ? $_POST['end'] : ''
+    ));
+    return crm_url("key&kid=$kid&tab=edit");
 }
 
 /**
@@ -639,14 +681,20 @@ function command_key_edit() {
  * @return The url to display on completion.
  */
 function command_key_delete() {
-    global $esc_post;
+    $kid = isset($_POST['kid']) ? (int)$_POST['kid'] : 0;
     // Verify permissions
     if (!user_access('key_delete')) {
         error_register('Permission denied: key_delete');
-        return crm_url('key&kid=' . $esc_post['kid']);
+        return crm_url("key&kid=$kid");
     }
-    key_delete($_POST);
-    return crm_url('members');
+    // Return to the key's contact
+    $key = crm_get_one('key', array('kid' => $kid));
+    if (empty($key)) {
+        error_register('Key not found');
+        return crm_url('keys');
+    }
+    key_delete($key);
+    return crm_url("contact&cid={$key['cid']}&tab=keys");
 }
 
 // Pages ///////////////////////////////////////////////////////////////////////
@@ -672,7 +720,7 @@ function key_page (&$page_data, $page_name, $options) {
     switch ($page_name) {
         case 'contact':
             // Capture contact cid
-            $cid = $options['cid'];
+            $cid = isset($options['cid']) ? $options['cid'] : '';
             if (empty($cid)) {
                 return;
             }
@@ -696,15 +744,15 @@ function key_page (&$page_data, $page_name, $options) {
             break;
         case 'key':
             // Capture key id
-            $kid = $options['kid'];
-            if (empty($kid)) {
+            $kid = isset($options['kid']) ? $options['kid'] : '';
+            if (empty($kid) || !user_access('key_view') || !crm_get_one('key', array('kid' => $kid))) {
                 return;
             }
             // Set page title
             page_set_title($page_data, key_description($kid));
             // Add edit tab
             if (user_access('key_edit')) {
-                page_add_content_top($page_data, theme('form', crm_get_form('key_edit', $kid), 'Edit'));
+                page_add_content_top($page_data, theme('form', crm_get_form('key_edit', $kid)), 'Edit');
             }
             break;
     }

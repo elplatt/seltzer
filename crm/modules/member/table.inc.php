@@ -21,24 +21,29 @@
 */
 
 /**
+ * @param $opts Table options.
+ * @param $column A member column that may be excluded.
+ * @return true if the column should be shown.
+ */
+function member_table_shows ($opts, $column) {
+    return !isset($opts['exclude']) || !is_array($opts['exclude']) || !in_array($column, $opts['exclude']);
+}
+
+/**
  * Return a table structure representing members.
  * @param $opts Options to pass to member_data().
  * @return The table structure.
  */
-function member_table ($opts = null) {
+function member_table ($opts = array()) {
     // Ensure user is allowed to view members
     if (!user_access('member_view')) {
         return null;
     }
-    // Determine settings
-    $export = false;
-    foreach ($opts as $option => $value) {
-        switch ($option) {
-            case 'export':
-                $export = $value;
-                break;
-        }
+    if (!is_array($opts)) {
+        $opts = array();
     }
+    // Determine settings
+    $export = !empty($opts['export']);
     // Get member data
     $members = member_data($opts);
     // Create table structure
@@ -67,13 +72,13 @@ function member_table ($opts = null) {
         $table['columns'][] = array('title'=>'Created By','class'=>'');
         $table['columns'][] = array('title'=>'Created Date','class'=>'');
         $table['columns'][] = array('title'=>'Created Time','class'=>'');
-        if (!array_key_exists('exclude', $opts) || !in_array('emergencyName', $opts['exclude'])) {
+        if (member_table_shows($opts, 'emergencyName')) {
             $table['columns'][] = array('title'=>'Emergency Contact','class'=>'');
         }
-        if (!array_key_exists('exclude', $opts) || !in_array('emergencyPhone', $opts['exclude'])) {
+        if (member_table_shows($opts, 'emergencyPhone')) {
             $table['columns'][] = array('title'=>'Emergency Phone','class'=>'');
         }
-        if (!array_key_exists('exclude', $opts) || !in_array('emergencyRelation', $opts['exclude'])) {
+        if (member_table_shows($opts, 'emergencyRelation')) {
             $table['columns'][] = array('title'=>'Emergency Relation','class'=>'');
         }
     }
@@ -89,56 +94,57 @@ function member_table ($opts = null) {
             // Construct name
             $contact = $member['contact'];
             $name_link = theme('contact_name', $contact, true);
-            // Construct membership info
-            $recentMembership = end($member['membership']);
+            // Construct membership info from the most recent membership
             $plan = '';
-            if (!empty($recentMembership) && empty($recentMembership['end'])) {
-                $plan = $recentMembership['plan']['name'];
+            if (!empty($member['membership'])) {
+                $recentMembership = end($member['membership']);
+                if (empty($recentMembership['end'])) {
+                    $plan = $recentMembership['plan']['name'];
+                }
             }
             // Construct role info
             $data = user_data(array('cid'=>$contact['cid']));
-            $user = $data[0];
-            $role = implode(", ", $user['roles']);
+            $role = empty($data) ? '' : implode(", ", $data[0]['roles']);
             // Add cells
             if ($export) {
-                $row[] = $member['contact']['cid'];
-                $row[] = $member['contact']['lastName'];
-                $row[] = $member['contact']['firstName'];
-                $row[] = $member['contact']['middleName'];
+                $row[] = crm_escape($member['contact']['cid']);
+                $row[] = crm_escape($member['contact']['lastName']);
+                $row[] = crm_escape($member['contact']['firstName']);
+                $row[] = crm_escape($member['contact']['middleName']);
             } else {
                 $row[] = $name_link;
             }
             if (user_access('member_membership_view')) {
-                $row[] = $plan;
+                $row[] = crm_escape($plan);
             }
-            $row[] = $role;
-            $row[] = $member['contact']['email'];
-            $row[] = $member['contact']['phone'];
+            $row[] = crm_escape($role);
+            $row[] = crm_escape($member['contact']['email']);
+            $row[] = crm_escape($member['contact']['phone']);
             if (!($member['contact']['createdBy'] == "Self-Registration")) {
                 $row[] = theme('contact_name', $member['contact']['createdBy'], true);
             } else {
-                $row[] = $member['contact']['createdBy'];
+                $row[] = crm_escape($member['contact']['createdBy']);
             }
-            $row[] = $member['contact']['createdDate'];
-            $row[] = $member['contact']['createdTime'];
-            if (!array_key_exists('exclude', $opts) || !in_array('emergencyName', $opts['exclude'])) {
-                $row[] = $member['member']['emergencyName'];
+            $row[] = crm_escape($member['contact']['createdDate']);
+            $row[] = crm_escape($member['contact']['createdTime']);
+            if (member_table_shows($opts, 'emergencyName')) {
+                $row[] = crm_escape($member['member']['emergencyName']);
             }
-            if (!array_key_exists('exclude', $opts) || !in_array('emergencyPhone', $opts['exclude'])) {
-                $row[] = $member['member']['emergencyPhone'];
+            if (member_table_shows($opts, 'emergencyPhone')) {
+                $row[] = crm_escape($member['member']['emergencyPhone']);
             }
-            if (!array_key_exists('exclude', $opts) || !in_array('emergencyRelation', $opts['exclude'])) {
-                $row[] = $member['member']['emergencyRelation'];
+            if (member_table_shows($opts, 'emergencyRelation')) {
+                $row[] = crm_escape($member['member']['emergencyRelation']);
             }
             // Construct ops array
             $ops = array();
             // Add edit op
             if (user_access('member_edit')) {
-                $ops[] = '<a href=' . crm_url('contact&cid=' . $member['cid'] . '&tab=edit') . '>edit</a>';
+                $ops[] = '<a href="' . crm_escape(crm_url('contact&cid=' . $member['cid'] . '&tab=edit')) . '">edit</a>';
             }
             // Add delete op
             if (user_access('member_delete')) {
-                $ops[] = '<a href=' . crm_url('delete&type=contact&amp;id=' . $member['cid']) . '>delete</a>';
+                $ops[] = '<a href="' . crm_escape(crm_url('delete&type=contact&id=' . $member['cid'])) . '">delete</a>';
             }
             // Add ops row
             if (!$export && (user_access('member_edit') || user_access('member_delete'))) {
@@ -157,8 +163,8 @@ function member_table ($opts = null) {
  * @return The table structure.
  */
 function member_voting_report_table () {
-    // Ensure user is allowed to view members
-    if (!user_access('member_view')) {
+    // Ensure user is allowed to list members
+    if (!user_access('member_list')) {
         return null;
     }
     // Get member data
@@ -171,32 +177,28 @@ function member_voting_report_table () {
     );
     // Add columns
     $table['columns'] = array();
-    if (user_access('member_view')) {
-        $table['columns'][] = array('title'=>'Name','class'=>'name');
-        $table['columns'][] = array('title'=>'Present','class'=>'check');
-        $table['columns'][] = array('title'=>'A','class'=>'');
-        $table['columns'][] = array('title'=>'B','class'=>'');
-        $table['columns'][] = array('title'=>'C','class'=>'');
-        $table['columns'][] = array('title'=>'D','class'=>'');
-        $table['columns'][] = array('title'=>'E','class'=>'');
-    }
+    $table['columns'][] = array('title'=>'Name','class'=>'name');
+    $table['columns'][] = array('title'=>'Present','class'=>'check');
+    $table['columns'][] = array('title'=>'A','class'=>'');
+    $table['columns'][] = array('title'=>'B','class'=>'');
+    $table['columns'][] = array('title'=>'C','class'=>'');
+    $table['columns'][] = array('title'=>'D','class'=>'');
+    $table['columns'][] = array('title'=>'E','class'=>'');
     // Loop through member data
     foreach ($members as $member) {
         // Add user data
         $row = array();
-        if (user_access('member_view')) {
-            $name = $member['contact']['lastName'] . ', ' . $member['contact']['firstName'];
-            if (!empty($member['contact']['middleName'])) {
-                $name .= ' ' . $member['contact']['middleName'];
-            }
-            $row[] = $name;
-            $row[] = ' ';
-            $row[] = ' ';
-            $row[] = ' ';
-            $row[] = ' ';
-            $row[] = ' ';
-            $row[] = ' ';
+        $name = $member['contact']['lastName'] . ', ' . $member['contact']['firstName'];
+        if (!empty($member['contact']['middleName'])) {
+            $name .= ' ' . $member['contact']['middleName'];
         }
+        $row[] = crm_escape($name);
+        $row[] = ' ';
+        $row[] = ' ';
+        $row[] = ' ';
+        $row[] = ' ';
+        $row[] = ' ';
+        $row[] = ' ';
         // Add row to table
         $table['rows'][] = $row;
     }
@@ -209,13 +211,13 @@ function member_voting_report_table () {
  * @param $opts Options to pass to member_plan_data().
  * @return The table structure.
  */
-function member_plan_table ($opts = null) {
+function member_plan_table ($opts = array()) {
     // Ensure user is allowed to view membership plans
     if (!user_access('member_plan_view')) {
         return null;
     }
     // Get membership plan data
-    $plans = member_plan_data($opts);
+    $plans = member_plan_data(is_array($opts) ? $opts : array());
     // Create table structure
     $table = array(
         'id' => ''
@@ -224,38 +226,26 @@ function member_plan_table ($opts = null) {
     );
     // Add columns
     $table['columns'] = array();
-    if (user_access('member_plan_view')) {
-        $table['columns'][] = array('title'=>'Name','class'=>'');
-        $table['columns'][] = array('title'=>'Price','class'=>'');
-        $table['columns'][] = array('title'=>'Active','class'=>'');
-        $table['columns'][] = array('title'=>'Voting','class'=>'');
-        if (user_access('member_plan_edit')) {
-            $table['columns'][] = array('title'=>'Ops','class'=>'');
-        }
+    $table['columns'][] = array('title'=>'Name','class'=>'');
+    $table['columns'][] = array('title'=>'Price','class'=>'');
+    $table['columns'][] = array('title'=>'Active','class'=>'');
+    $table['columns'][] = array('title'=>'Voting','class'=>'');
+    if (user_access('member_plan_edit')) {
+        $table['columns'][] = array('title'=>'Ops','class'=>'');
     }
     // Loop through plan data
     foreach ($plans as $plan) {
         // Add plan data to table
         $row = array();
-        if (user_access('member_plan_view')) {
-            // Add cells
-            $row[] = $plan['name'];
-            $row[] = $plan['price'];
-            $row[] = $plan['active'] ? 'Yes' : 'No';
-            $row[] = $plan['voting'] ? 'Yes' : 'No';
-        }
-        // Construct ops array
-        $ops = array();
-        // Add edit op
-        if (user_access('member_plan_edit')) {
-            $ops[] = '<a href=' . crm_url('plan&pid=' . $plan['pid'] . '&tab=edit') . '>edit</a>';
-        }
-        // Add delete op
-        if (user_access('member_plan_edit')) {
-            $ops[] = '<a href=' . crm_url('delete&type=member_plan&amp;id=' . $plan['pid']) . '>delete</a>';
-        }
+        $row[] = crm_escape($plan['name']);
+        $row[] = crm_escape($plan['price']);
+        $row[] = $plan['active'] ? 'Yes' : 'No';
+        $row[] = $plan['voting'] ? 'Yes' : 'No';
         // Add ops row
         if (user_access('member_plan_edit')) {
+            $ops = array();
+            $ops[] = '<a href="' . crm_escape(crm_url('plan&pid=' . $plan['pid'] . '&tab=edit')) . '">edit</a>';
+            $ops[] = '<a href="' . crm_escape(crm_url('delete&type=member_plan&id=' . $plan['pid'])) . '">delete</a>';
             $row[] = join(' ', $ops);
         }
         // Add row to table
@@ -270,12 +260,19 @@ function member_plan_table ($opts = null) {
  * @param $opts Options to pass to member_membership_data().
  * @return The table structure.
  */
-function member_membership_table ($opts = null) {
-    // Ensure user is allowed to view members
+function member_membership_table ($opts = array()) {
+    // Ensure user is allowed to view memberships
     if (!user_access('member_membership_view')) {
         return null;
     }
-    // Get member data
+    if (!is_array($opts)) {
+        $opts = array();
+    }
+    // Members see their own memberships; staff who list members see anyone's
+    if (!user_access('member_list') && (empty($opts['cid']) || $opts['cid'] != user_id())) {
+        return null;
+    }
+    // Get membership data
     $memberships = member_membership_data($opts);
     // Create table structure
     $table = array(
@@ -285,12 +282,10 @@ function member_membership_table ($opts = null) {
     );
     // Add columns
     $table['columns'] = array();
-    if (user_access('member_membership_view')) {
-        $table['columns'][] = array('title'=>'Start','class'=>'');
-        $table['columns'][] = array('title'=>'End','class'=>'');
-        $table['columns'][] = array('title'=>'Plan','class'=>'');
-        $table['columns'][] = array('title'=>'Price','class'=>'');
-    }
+    $table['columns'][] = array('title'=>'Start','class'=>'');
+    $table['columns'][] = array('title'=>'End','class'=>'');
+    $table['columns'][] = array('title'=>'Plan','class'=>'');
+    $table['columns'][] = array('title'=>'Price','class'=>'');
     // Add ops column
     if (user_access('member_membership_edit')) {
         $table['columns'][] = array('title'=>'Ops','class'=>'');
@@ -299,24 +294,15 @@ function member_membership_table ($opts = null) {
     foreach ($memberships as $membership) {
         // Add user data
         $row = array();
-        if (user_access('member_membership_view')) {
-            $row[] = $membership['start'];
-            $row[] = $membership['end'];
-            $row[] = $membership['plan']['name'];
-            $row[] = $membership['plan']['price'];
-        }
-        // Construct ops array
-        $ops = array();
-        // Add edit op
-        if (user_access('member_membership_edit')) {
-            $ops[] = '<a href=' . crm_url('membership&sid=' . $membership['sid'] . '&tab=edit') . '>edit</a>';
-        }
-        // Add delete op
-        if (user_access('member_edit')) {
-            $ops[] = '<a href=' . crm_url('delete&type=member_membership&amp;id=' . $membership['sid']) . '>delete</a>';
-        }
+        $row[] = crm_escape($membership['start']);
+        $row[] = crm_escape($membership['end']);
+        $row[] = crm_escape($membership['plan']['name']);
+        $row[] = crm_escape($membership['plan']['price']);
         // Add ops row
-        if (!empty($ops)) {
+        if (user_access('member_membership_edit')) {
+            $ops = array();
+            $ops[] = '<a href="' . crm_escape(crm_url('membership&sid=' . $membership['sid'] . '&tab=edit')) . '">edit</a>';
+            $ops[] = '<a href="' . crm_escape(crm_url('delete&type=member_membership&id=' . $membership['sid'])) . '">delete</a>';
             $row[] = join(' ', $ops);
         }
         // Add row to table
@@ -331,20 +317,16 @@ function member_membership_table ($opts = null) {
  * @param $opts Options to pass to member_data().
  * @return The table structure.
  */
-function member_details_table ($opts = null) {
+function member_details_table ($opts = array()) {
     // Ensure user is allowed to view members
     if (!user_access('member_view')) {
         return null;
     }
-    // Determine settings
-    $export = false;
-    foreach ($opts as $option => $value) {
-        switch ($option) {
-            case 'export':
-                $export = $value;
-                break;
-        }
+    if (!is_array($opts)) {
+        $opts = array();
     }
+    // Determine settings
+    $export = !empty($opts['export']);
     // Get member data
     $members = member_data($opts);
     // Create table structure
@@ -355,55 +337,49 @@ function member_details_table ($opts = null) {
     );
     // Add columns
     $table['columns'] = array();
-    if (user_access('member_view')) {
-        if (!array_key_exists('exclude', $opts) || !in_array('emergencyName', $opts['exclude'])) {
-            $table['columns'][] = array('title'=>'Emergency Contact','class'=>'');
-        }
-        if (!array_key_exists('exclude', $opts) || !in_array('emergencyPhone', $opts['exclude'])) {
-            $table['columns'][] = array('title'=>'Emergency Phone','class'=>'');
-        }
-        if (!array_key_exists('exclude', $opts) || !in_array('emergencyRelation', $opts['exclude'])) {
-            $table['columns'][] = array('title'=>'Emergency Relation','class'=>'');
-        }
-        $table['columns'][] = array('title'=>'Address 1','class'=>'');
-        $table['columns'][] = array('title'=>'Address 2','class'=>'');
-        $table['columns'][] = array('title'=>'Address 3','class'=>'');
-        $table['columns'][] = array('title'=>'Town/City','class'=>'');
-        $table['columns'][] = array('title'=>'Zip/Postal Code','class'=>'');
+    if (member_table_shows($opts, 'emergencyName')) {
+        $table['columns'][] = array('title'=>'Emergency Contact','class'=>'');
     }
+    if (member_table_shows($opts, 'emergencyPhone')) {
+        $table['columns'][] = array('title'=>'Emergency Phone','class'=>'');
+    }
+    if (member_table_shows($opts, 'emergencyRelation')) {
+        $table['columns'][] = array('title'=>'Emergency Relation','class'=>'');
+    }
+    $table['columns'][] = array('title'=>'Address 1','class'=>'');
+    $table['columns'][] = array('title'=>'Address 2','class'=>'');
+    $table['columns'][] = array('title'=>'Address 3','class'=>'');
+    $table['columns'][] = array('title'=>'Town/City','class'=>'');
+    $table['columns'][] = array('title'=>'Zip/Postal Code','class'=>'');
     // Add ops column
-    if (!$export && (user_access('member_edit') || user_access('member_delete'))) {
+    if (!$export && user_access('member_edit')) {
         $table['columns'][] = array('title'=>'Ops','class'=>'');
     }
     // Loop through member data
     foreach ($members as $member) {
+        // Only staff who list members, or the member themselves
+        if (!user_access('member_list') && $member['cid'] != user_id()) {
+            continue;
+        }
         // Add user data
         $row = array();
-        if (user_access('member_view')) {
-            if (!array_key_exists('exclude', $opts) || !in_array('emergencyName', $opts['exclude'])) {
-                $row[] = $member['member']['emergencyName'];
-            }
-            if (!array_key_exists('exclude', $opts) || !in_array('emergencyPhone', $opts['exclude'])) {
-                $row[] = $member['member']['emergencyPhone'];
-            }
-            if (!array_key_exists('exclude', $opts) || !in_array('emergencyRelation', $opts['exclude'])) {
-                $row[] = $member['member']['emergencyRelation'];
-            }
-            $row[] = $member['member']['address1'];
-            $row[] = $member['member']['address2'];
-            $row[] = $member['member']['address3'];
-            $row[] = $member['member']['town_city'];
-            $row[] = $member['member']['zipcode'];
+        if (member_table_shows($opts, 'emergencyName')) {
+            $row[] = crm_escape($member['member']['emergencyName']);
         }
-        // Construct ops array
-        $ops = array();
-        // Add edit op
-        if (user_access('member_edit')) {
-            $ops[] = '<a href=' . crm_url('contact&cid=' . $member['cid'] . '&tab=edit') . '>edit</a>';
+        if (member_table_shows($opts, 'emergencyPhone')) {
+            $row[] = crm_escape($member['member']['emergencyPhone']);
         }
+        if (member_table_shows($opts, 'emergencyRelation')) {
+            $row[] = crm_escape($member['member']['emergencyRelation']);
+        }
+        $row[] = crm_escape($member['member']['address1']);
+        $row[] = crm_escape($member['member']['address2']);
+        $row[] = crm_escape($member['member']['address3']);
+        $row[] = crm_escape($member['member']['town_city']);
+        $row[] = crm_escape($member['member']['zipcode']);
         // Add ops row
-        if (!$export && (user_access('member_edit'))) {
-            $row[] = join(' ', $ops);
+        if (!$export && user_access('member_edit')) {
+            $row[] = '<a href="' . crm_escape(crm_url('contact&cid=' . $member['cid'] . '&tab=edit')) . '">edit</a>';
         }
         // Add row to table
         $table['rows'][] = $row;
