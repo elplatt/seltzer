@@ -24,6 +24,8 @@
 $db_connect = mysqli_connect($config_db_host, $config_db_user, $config_db_password, $config_db_db);
 $res = $db_connect;
 if (!$res) die(mysqli_error($db_connect));
+// Read and write text as UTF-8, matching the utf8mb4 tables, the pages and the emails
+mysqli_set_charset($db_connect, 'utf8mb4');
 
 // Connect to session
 session_start();
