@@ -23,19 +23,32 @@
 /**
  * Generate description for a membership plan.
  * @param $sid The sid of the membership.
- * @return The description string.
+ * @return The description string, escaped for html.
  */
 function member_membership_description ($sid) {
     // Get membership data
     $data = member_membership_data(array('sid'=>$sid));
+    if (empty($data)) {
+        return '';
+    }
     $membership = $data[0];
-    // Get member contact info
-    $data = member_data(array('cid'=>$membership['cid']));
-    $contact = $data[0];
     // Construct description
     $description = 'Membership: ';
-    $description .= theme_contact_name($contact['cid']);
-    $description .= ' - Plan: ' . $membership['plan']['name'];
-    $description .= ' : Starting ' . $membership['start'];
+    $description .= theme_contact_name($membership['cid']);
+    $description .= ' - Plan: ' . crm_escape($membership['plan']['name']);
+    $description .= ' : Starting ' . crm_escape($membership['start']);
     return $description;
+}
+
+/**
+ * @param $date A date string.
+ * @return true if $date is a real date in the format YYYY-MM-DD.
+ */
+function member_date_valid ($date) {
+    $date = (string)$date;
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
+        return false;
+    }
+    list($year, $month, $day) = array_map('intval', explode('-', $date));
+    return checkdate($month, $day, $year);
 }

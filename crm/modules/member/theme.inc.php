@@ -23,7 +23,7 @@
 /**
  * @return The themed html for an active member email report.
  */
-function theme_member_email_report ($opts) {
+function theme_member_email_report ($opts = array()) {
     $output = '<div class="member-email-report">';
     $title = '';
     if (isset($opts['filter']) && isset($opts['filter']['active'])) {
@@ -33,7 +33,7 @@ function theme_member_email_report ($opts) {
     $title .= 'Email Report';
     $output .= "<h2>$title</h2>";
     $output .= '<textarea rows="10" cols="80">';
-    $output .= member_email_report($opts);
+    $output .= crm_escape(member_email_report($opts));
     $output .= '</textarea>';
     $output .= '</div>';
     return $output;
@@ -44,6 +44,9 @@ function theme_member_email_report ($opts) {
  */
 function theme_member_membership_report () {
     $json = member_statistics();
+    if ($json === '[]') {
+        return '<h2>Membership Report</h2><p>No membership data available.</p>';
+    }
     $output = <<<EOF
 <h2>Membership Report</h2>
 <svg id="membership-report" width="960" height="500">
@@ -80,7 +83,6 @@ var colors = [];
 //var goff = Math.round(Math.random()*15);
 //var boff = Math.round(Math.random()*15);
 var roff = 12, goff = 7, boff = 8;
-console.log([roff, goff, boff]);
 for (var i = 0; i < layers.length; i++) {
     var r = ((i+roff) * 3) % 16;
     var g = ((i+goff) * 5) % 16;
@@ -166,7 +168,7 @@ function theme_member_plan_description ($pid) {
     if (count($data) < 1) {
         return '';
     }
-    $output = $data[0]['name'] . ' : ' . $data[0]['price'];
+    $output = crm_escape($data[0]['name'] . ' : ' . $data[0]['price']);
     return $output;
 }
 
@@ -176,25 +178,39 @@ function theme_member_plan_description ($pid) {
  */
 function theme_member_created_email ($cid) {
     // Get info on the logged in user
-    $data = contact_data(array('cid'=>user_id()));
-    $admin = $data[0];
-    $adminName = theme_contact_name($admin['cid']);
+    $adminName = theme_contact_name(user_id());
     // Get info on member
     $data = member_data(array('cid'=>$cid));
-    $member = $data[0];
-    $contact = $member['contact'];
+    if (empty($data)) {
+        return '';
+    }
+    $contact = $data[0]['contact'];
+    $details = $data[0]['member'];
     $name = theme_contact_name($contact['cid']);
-    // Get info on member's plan
-    $data = member_membership_data(array('cid'=>$cid, $filter=>array('active'=>true)));
-    $date = $data[0]['start'];
-    $plan = $data[0]['plan']['name'];
+    // Get info on member's current plan
+    $plan = '';
+    $date = '';
+    $memberships = member_membership_data(array('cid'=>$cid, 'filter'=>array('active'=>true)));
+    if (!empty($memberships)) {
+        $plan = $memberships[0]['plan']['name'];
+        $date = $memberships[0]['start'];
+    }
     $output = "<p>Contact info:<br/>\n";
     $output .= "Name: $name<br/>\n";
-    $output .= "Email: $contact[email]<br/>\n";
-    $output .= "Phone: $contact[phone]\n</p>\n";
+    $output .= "Email: " . crm_escape($contact['email']) . "<br/>\n";
+    $output .= "Phone: " . crm_escape($contact['phone']) . "\n</p>\n";
+    $output .= "<p>Member info:<br/>\n";
+    $output .= "Emergency Contact: " . crm_escape($details['emergencyName']) . "<br/>\n";
+    $output .= "Emergency Phone: " . crm_escape($details['emergencyPhone']) . "<br/>\n";
+    $output .= "Emergency Relation: " . crm_escape($details['emergencyRelation']) . "<br/>\n";
+    $output .= "Address 1: " . crm_escape($details['address1']) . "<br/>\n";
+    $output .= "Address 2: " . crm_escape($details['address2']) . "<br/>\n";
+    $output .= "Address 3: " . crm_escape($details['address3']) . "<br/>\n";
+    $output .= "Town/City: " . crm_escape($details['town_city']) . "<br/>\n";
+    $output .= "Zip/Postal Code: " . crm_escape($details['zipcode']) . "\n</p>\n";
     $output .= "<p>Membership info:<br/>\n";
-    $output .= "Plan: $plan<br/>\n";
-    $output .= "Start date: $date\n</p>\n";
+    $output .= "Plan: " . crm_escape($plan) . "<br/>\n";
+    $output .= "Start date: " . crm_escape($date) . "\n</p>\n";
     if (user_id()) {
         $output .= "<p>Entered by: $adminName</p>\n";
     } else {
@@ -230,7 +246,10 @@ function theme_member_plan_name ($plan, $link = false, $path = 'plan') {
     if (!is_array($plan)) {
         $plan = crm_get_one('member_plan', array('pid'=>$plan));
     }
-    $name = $plan['name'];
+    if (empty($plan)) {
+        return '';
+    }
+    $name = crm_escape($plan['name']);
     if ($link) {
         $url_opts = array('query' => array('pid' => $plan['pid']));
         $name = crm_link($name, $path, $url_opts);

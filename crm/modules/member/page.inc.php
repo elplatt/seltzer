@@ -55,7 +55,7 @@ function member_page (&$page_data, $page_name, $options) {
             if (user_access('member_list')) {
                 $view = theme('form', crm_get_form('member_filter'));
                 $opts = array(
-                    'filter'=>$_SESSION['member_filter']
+                    'filter'=>(isset($_SESSION['member_filter']) ? $_SESSION['member_filter'] : array())
                     , 'show_export'=>true
                     , 'exclude'=>array(
                         'emergencyName'
@@ -93,8 +93,8 @@ function member_page (&$page_data, $page_name, $options) {
             break;
         case 'plan':
             // Capture plan id
-            $pid = $_GET['pid'];
-            if (empty($pid)) {
+            $pid = isset($_GET['pid']) ? $_GET['pid'] : '';
+            if (empty($pid) || !member_plan_data(array('pid' => $pid))) {
                 return;
             }
             // Set page title
@@ -106,8 +106,12 @@ function member_page (&$page_data, $page_name, $options) {
             break;
         case 'contact':
             // Capture member id
-            $cid = $_GET['cid'];
+            $cid = isset($options['cid']) ? $options['cid'] : '';
             if (empty($cid)) {
+                return;
+            }
+            // Only members have member details and memberships
+            if (!user_subject_access($cid, 'member_member') || !member_exists($cid)) {
                 return;
             }
             // Add view tab
@@ -123,7 +127,7 @@ function member_page (&$page_data, $page_name, $options) {
                 page_add_content_bottom($page_data, $edit, 'Edit');
             }
             // Add plan tab
-            if (user_access('member_membership_edit') || $cid == user_id()) {
+            if (user_access('member_membership_edit') || ($cid == user_id() && user_access('member_membership_view'))) {
                 $plan = theme('table', crm_get_table('member_membership', array('cid' => $cid)));
                 $plan .= theme('form', crm_get_form('member_membership_add', $cid));
                 page_add_content_top($page_data, $plan, 'Plan');
@@ -131,8 +135,8 @@ function member_page (&$page_data, $page_name, $options) {
             break;
         case 'membership':
             // Capture membership id
-            $sid = $_GET['sid'];
-            if (empty($sid)) {
+            $sid = isset($_GET['sid']) ? $_GET['sid'] : '';
+            if (empty($sid) || !member_membership_data(array('sid' => $sid))) {
                 return;
             }
             // Set page title
@@ -143,8 +147,11 @@ function member_page (&$page_data, $page_name, $options) {
             }
             break;
         case 'reports':
-            if (user_access('member_view')) {
-                $reports = theme('member_membership_report');
+            if (user_access('report_view') && user_access('member_view')) {
+                $reports = '';
+                if (user_access('member_membership_view')) {
+                    $reports .= theme('member_membership_report');
+                }
                 if (user_access('member_list')) {
                     $reports .= theme('member_email_report', array('filter'=>array('active'=>true)));
                     $reports .= theme('member_email_report', array('filter'=>array('active'=>false)));

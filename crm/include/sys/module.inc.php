@@ -129,6 +129,18 @@ function module_install () {
         error_register('The database must be empty before you can install ' . title() . " " . crm_version() . '!');
         return false;
     }
+    // The admin account needs a real email address and a strong enough password
+    $email = isset($_POST['email']) ? trim((string)$_POST['email']) : '';
+    $password = isset($_POST['password']) ? (string)$_POST['password'] : '';
+    if (filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+        error_register('Please enter a valid admin email address');
+        return false;
+    }
+    $problem = user_password_problem($password);
+    if ($problem !== '') {
+        error_register($problem);
+        return false;
+    }
     foreach (module_list() as $module) {
         // Call the module's installation function
         $installer = $module . '_install';
@@ -140,15 +152,13 @@ function module_install () {
         module_set_schema_revision($module, $revision);
     }
     // Add admin contact and user
-    $sql = "
+    crm_db_execute("
         INSERT INTO `contact`
         (`firstName`, `lastName`, `email`)
         VALUES
-        ('Admin', 'User', '$esc_post[email]')
-    ";
-    $res = mysqli_query($db_connect, $sql);
-    if (!$res) die(mysqli_error($db_connect));
-    $cid = mysqli_insert_id($db_connect);
+        ('Admin', 'User', ?)
+    ", array($email));
+    $cid = crm_db_insert_id();
     $esc_cid = mysqli_real_escape_string($db_connect, $cid);
     $esc_date = mysqli_real_escape_string($db_connect, date("Y-m-d"));
     $esc_time = mysqli_real_escape_string($db_connect, date("H:i:s", time()));
@@ -161,8 +171,8 @@ function module_install () {
     ";
     $res = mysqli_query($db_connect, $sql);
     if (!$res) die(mysqli_error($db_connect));
-    $salt = user_salt();
-    $esc_hash = mysqli_real_escape_string($db_connect, user_hash($_POST['password'], $salt));
+    list($hash, $salt) = user_password_hash($_POST['password']);
+    $esc_hash = mysqli_real_escape_string($db_connect, $hash);
     $esc_salt = mysqli_real_escape_string($db_connect, $salt);
     $sql = "
         INSERT INTO `user`
@@ -303,7 +313,8 @@ function command_module_install () {
     // Create tables
     $res = module_install();
     if (!$res) {
-        return crm_url();
+        // Back to the install form, which only install.php shows
+        return base_path() . 'install.php';
     }
     message_register(title() . " " . crm_version() . ' has been installed.');
     message_register('You may log in as user "admin"');
@@ -315,7 +326,10 @@ function command_module_install () {
  * @return The url to redirect to on completion.
  */
 function command_module_upgrade () {
-    global $esc_post;
+    if (!user_access('module_upgrade')) {
+        error_register('Permission denied: module_upgrade');
+        return crm_url();
+    }
     // Create tables
     $res = module_upgrade();
     if (!$res) {
@@ -336,14 +350,14 @@ function module_init () {
         if (function_exists($style_func)) {
             $stylesheets = call_user_func($style_func);
             foreach ($stylesheets as $sheet) {
-                $core_stylesheets[] = "include/$module/$sheet";
+                $core_stylesheets[] = "modules/$module/$sheet";
             }
         }
         $script_func = $module . '_scripts';
         if (function_exists($script_func)) {
             $scripts = call_user_func($script_func);
             foreach ($scripts as $script) {
-                $core_scripts[] = "include/$module/$script";
+                $core_scripts[] = "modules/$module/$script";
             }
         }
     }
